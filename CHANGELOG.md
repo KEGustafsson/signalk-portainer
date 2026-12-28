@@ -22,6 +22,11 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   the parked row and reported as saved, then forgotten at the next restart. A
   name configured with a stray space could not be saved against at all.
 
+- **A log stream that fails says its hint once.** The stream mapped failures
+  separately from every other route and had missed the fix that stopped the hint
+  being repeated inside the error. There is now one mapping, so a stream failure
+  also carries what Portainer itself said about it.
+
 - **A stack write no longer reverts what it was meant to preserve.** Portainer's
   update and redeploy routes rewrite a stack's environment — and the redeploy
   its branch and stored git credentials too — from whatever the request

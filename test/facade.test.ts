@@ -766,6 +766,31 @@ describe('facade log streaming', () => {
     expect(res.text).toContain('[redacted]');
   });
 
+  it('says the hint once mid-stream, and carries what Portainer said', async () => {
+    // The JSON routes had stopped repeating the hint inside the error; the
+    // stream had a mapping of its own, and the viewer showed the hint twice.
+    const registry = failingStream(
+      new PortainerError({
+        status: 500,
+        method: 'GET',
+        path: '/logs',
+        message: 'the log could not be read',
+        hint: 'check the logging driver',
+        body: '{"message":"configured logging driver does not support reading"}',
+      }),
+      { afterALine: true },
+    );
+
+    const res = await request(buildApp(registry)).get('/api/containers/abc123def456/logs/stream');
+
+    const data = /event: error\ndata: (.*)\n/.exec(res.text)?.[1] ?? '{}';
+    expect(JSON.parse(data)).toMatchObject({
+      error: 'the log could not be read',
+      hint: 'check the logging driver',
+      detail: expect.stringContaining('does not support reading') as string,
+    });
+  });
+
   it('redacts a failure reported as a status too', async () => {
     const registry = failingStream(
       new PortainerError({

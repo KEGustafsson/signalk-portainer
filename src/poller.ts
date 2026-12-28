@@ -1,6 +1,6 @@
 import type { TelemetryLevel } from './config';
 import { DeltaBuilder, type InstanceSnapshot, type MetaValue, type PathValue } from './deltas';
-import { PortainerError } from './errors';
+import { messageOf, PortainerError } from './errors';
 import { assignKeys } from './paths';
 import type { InstanceRegistry } from './registry';
 import type { DockerContainer } from './types';
@@ -133,11 +133,7 @@ export class DeltaPoller {
       // `snapshot` contains its own failures and `publishInstance` contains
       // its own; this is the backstop, because an unhandled rejection from a
       // stream callback ends the Signal K process rather than the read.
-      this.deps.log(
-        `event-driven read of instance ${name} failed: ${
-          cause instanceof Error ? cause.message : String(cause)
-        }`,
-      );
+      this.deps.log(`event-driven read of instance ${name} failed: ${messageOf(cause)}`);
     } finally {
       this.refreshing.delete(name);
     }
@@ -183,9 +179,7 @@ export class DeltaPoller {
       try {
         this.deps.onHealth?.(health);
       } catch (cause) {
-        this.deps.log(
-          `reporting health failed: ${cause instanceof Error ? cause.message : String(cause)}`,
-        );
+        this.deps.log(`reporting health failed: ${messageOf(cause)}`);
       }
     } catch (cause) {
       // A poll must never be worse than a poll that reports "unreachable".
@@ -193,7 +187,7 @@ export class DeltaPoller {
       // its own; this is the backstop for everything else, because an
       // unhandled rejection here ends the whole Signal K process rather than
       // the poll.
-      this.deps.log(`poll failed: ${cause instanceof Error ? cause.message : String(cause)}`);
+      this.deps.log(`poll failed: ${messageOf(cause)}`);
     } finally {
       this.polling = false;
     }
@@ -231,9 +225,7 @@ export class DeltaPoller {
       // Signal K itself all run here, and any of them can throw on a container
       // list the plugin did not expect. Contained per instance so that one
       // instance's surprise cannot silence the instance beside it.
-      this.deps.log(
-        `publishing instance ${name} failed: ${cause instanceof Error ? cause.message : String(cause)}`,
-      );
+      this.deps.log(`publishing instance ${name} failed: ${messageOf(cause)}`);
     }
   }
 

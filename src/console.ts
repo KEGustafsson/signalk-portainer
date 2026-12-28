@@ -10,6 +10,7 @@
 
 import { WebSocket } from 'ws';
 import type { PortainerClient } from './client';
+import { messageOf } from './errors';
 import { relay, RELAY_CLOSE, type RelaySocket } from './execrelay';
 import type { ConsoleSessions } from './consolesessions';
 import type { ExecTickets } from './exectickets';
@@ -137,9 +138,7 @@ export function openConsole(options: ConsoleOptions): ConsoleServer {
     // the listeners it registers first, say — would otherwise be an unhandled
     // rejection, and Node ends the whole Signal K process on one of those.
     void accept(socket, request, options, limits, open, state).catch((cause: unknown) => {
-      options.log(
-        `console connection failed: ${cause instanceof Error ? cause.message : String(cause)}`,
-      );
+      options.log(`console connection failed: ${messageOf(cause)}`);
     });
   });
 
@@ -285,11 +284,7 @@ async function accept(
     release?.();
     if (sessionAdded) options.sessions.remove(grant.session);
     const refused = cause instanceof StreamLimitError;
-    options.log(
-      `console on ${grant.containerId.slice(0, 12)} refused: ${
-        cause instanceof Error ? cause.message : String(cause)
-      }`,
-    );
+    options.log(`console on ${grant.containerId.slice(0, 12)} refused: ${messageOf(cause)}`);
     browser.close(
       refused ? RELAY_CLOSE.refused : RELAY_CLOSE.upstream,
       refused ? 'too many consoles are open' : 'could not open the shell',

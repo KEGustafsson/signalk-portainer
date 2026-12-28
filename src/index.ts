@@ -12,6 +12,7 @@ import { ExecTickets } from './exectickets';
 import { openConsole, type ConsoleServer } from './console';
 import { ConsoleSessions } from './consolesessions';
 import { registerRoutes, type FacadeHandle } from './facade';
+import { messageOf } from './errors';
 import { ContainerEvents } from './events';
 import { DeltaPoller, type InstanceHealth, type KeyedContainer } from './poller';
 import { PutHandlers, replaceKnownContainers } from './put';
@@ -174,7 +175,7 @@ const plugin = (app: SignalKApp): SignalKPlugin => {
       else setError(`${up.length}/${health.length} instances reachable — ${detail}`);
     } catch (cause) {
       if (registry !== active) return;
-      setError(`Health check failed: ${cause instanceof Error ? cause.message : String(cause)}`);
+      setError(`Health check failed: ${messageOf(cause)}`);
     }
   };
 
@@ -386,7 +387,7 @@ const plugin = (app: SignalKApp): SignalKPlugin => {
         // running one does.
         shutdown();
         if (cause instanceof ConfigError) setError(cause.message);
-        else setError(`Failed to start: ${cause instanceof Error ? cause.message : String(cause)}`);
+        else setError(`Failed to start: ${messageOf(cause)}`);
       }
     },
 

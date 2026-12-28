@@ -1,4 +1,5 @@
 import type { PluginConfig } from './config';
+import { messageOf } from './errors';
 import { joinPath, matchesContainerIdentity } from './paths';
 import type { InstanceRegistry } from './registry';
 import { isSelfContainer, type SelfContainer } from './self';
@@ -171,7 +172,7 @@ export class PutHandlers {
           callback({ state: 'COMPLETED', statusCode: 200 });
         })
         .catch((cause: unknown) => {
-          const message = cause instanceof Error ? cause.message : String(cause);
+          const message = messageOf(cause);
           this.deps.log(`PUT ${path} = ${requested}: ${message}`);
           // A container that has gone is the writer's 404, not a gateway
           // failure: nothing was ever sent to Docker.

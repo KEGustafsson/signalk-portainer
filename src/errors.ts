@@ -2,6 +2,11 @@ import { redactText } from './redact';
 
 export type AuthMode = 'apiKey' | 'userPass';
 
+/** The text of anything that can be thrown, which need not be an Error. */
+export function messageOf(cause: unknown): string {
+  return cause instanceof Error ? cause.message : String(cause);
+}
+
 /**
  * Every Portainer failure surfaces as one of these, carrying an actionable
  * hint rather than a bare status code. The hints encode the mistakes that
@@ -127,7 +132,7 @@ export class PortainerError extends Error {
     path: string,
     baseUrl: string,
   ): PortainerError {
-    const detail = redactText(cause instanceof Error ? cause.message : String(cause));
+    const detail = redactText(messageOf(cause));
     const code = causeCode(cause);
     const tls = code ? TLS_HINTS[code] : undefined;
     const transport = code ? TRANSPORT_HINTS[code] : undefined;

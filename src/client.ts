@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { performance } from 'node:perf_hooks';
 import { Agent, getGlobalDispatcher, fetch as undiciFetch, type Dispatcher } from 'undici';
 import { TtlCache, TTL } from './cache';
-import { PortainerError, type AuthMode } from './errors';
+import { messageOf, PortainerError, type AuthMode } from './errors';
 import { LogDemuxer, type LogFrame } from './logframes';
 import { redactValue } from './redact';
 import {
@@ -1197,9 +1197,7 @@ export class PortainerClient {
       const version = await this.json<PortainerVersion>('GET', '/api/system/version');
       return typeof version === 'object' && version !== null ? version : undefined;
     } catch (cause) {
-      this.log(
-        `system version probe failed: ${cause instanceof Error ? cause.message : String(cause)}`,
-      );
+      this.log(`system version probe failed: ${messageOf(cause)}`);
       return undefined;
     }
   }
@@ -1390,9 +1388,7 @@ export class PortainerClient {
         this.systemStatus().catch((cause: unknown) => {
           // Swallowed so a missing version never fails the probe, but logged so
           // an auth or TLS failure here is diagnosable rather than invisible.
-          this.log(
-            `system status probe failed: ${cause instanceof Error ? cause.message : String(cause)}`,
-          );
+          this.log(`system status probe failed: ${messageOf(cause)}`);
           return undefined;
         }),
       ]);
@@ -2066,9 +2062,7 @@ export class PortainerClient {
     if (!this.ownsDispatcher || !this.dispatcher) return;
     const agent = this.dispatcher;
     const report = (what: string, cause: unknown): void => {
-      this.log(
-        `dispatcher ${what} failed: ${cause instanceof Error ? cause.message : String(cause)}`,
-      );
+      this.log(`dispatcher ${what} failed: ${messageOf(cause)}`);
     };
     // A graceful close waits for in-flight requests, and never finishes while
     // a response body is left unread — a deploy still answering at stop(), an

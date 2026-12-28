@@ -1,3 +1,4 @@
+import { messageOf } from './errors';
 import type { InstanceRegistry } from './registry';
 import type { DockerEvent } from './types';
 
@@ -191,9 +192,7 @@ export class ContainerEvents {
         if (!subscription.quiet) {
           subscription.quiet = true;
           this.deps.log(
-            `events on instance ${name} unavailable, falling back to polling: ${
-              cause instanceof Error ? cause.message : String(cause)
-            }`,
+            `events on instance ${name} unavailable, falling back to polling: ${messageOf(cause)}`,
           );
         }
       }
@@ -232,11 +231,7 @@ export class ContainerEvents {
         // A listener that throws must not end the subscription: the next
         // event would then never be seen, and the plugin would be back to
         // polling with no sign of why.
-        this.deps.log(
-          `reading instance ${name} after an event failed: ${
-            cause instanceof Error ? cause.message : String(cause)
-          }`,
-        );
+        this.deps.log(`reading instance ${name} after an event failed: ${messageOf(cause)}`);
       }
     }, this.deps.settleMs ?? SETTLE_MS);
     subscription.settle.unref?.();
