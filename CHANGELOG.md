@@ -17,6 +17,11 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Fixed
 
+- **A chosen environment is saved to the row it was chosen for.** With a parked,
+  disabled row of the same name above the running one, the choice was written to
+  the parked row and reported as saved, then forgotten at the next restart. A
+  name configured with a stray space could not be saved against at all.
+
 - **A stack write no longer reverts what it was meant to preserve.** Portainer's
   update and redeploy routes rewrite a stack's environment — and the redeploy
   its branch and stored git credentials too — from whatever the request

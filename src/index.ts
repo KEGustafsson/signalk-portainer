@@ -188,7 +188,11 @@ const plugin = (app: SignalKApp): SignalKPlugin => {
       throw new Error('this Signal K server cannot save plugin options');
     }
     const raw = rawOptions;
-    const entry = raw?.instances?.find((candidate) => candidate.name === instance);
+    // The row the running instance was built from: normalization trims its name
+    // and skips disabled rows, so the first one spelled this way may be parked.
+    const entry = raw?.instances?.find(
+      (candidate) => candidate?.enabled !== false && candidate?.name?.trim() === instance,
+    );
     if (!entry) {
       throw new Error(`no configured instance named "${instance}" to save against`);
     }

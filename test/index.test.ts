@@ -834,6 +834,33 @@ describe('saving the environment the panel picked', () => {
     await instance.stop();
   });
 
+  it('saves to the row that is running, not a parked one of the same name', async () => {
+    // Normalization skips disabled rows and trims names, so matching the raw
+    // name alone wrote the choice where a restart would never read it — and
+    // answered `persisted: true`.
+    twoEnvironments();
+    const harness = createApp();
+    const { instance, server } = startWith(harness, {
+      instances: [
+        { name: 'boat', enabled: false },
+        { name: ' boat ', host: 'boat.test', apiKey: 'ptr_boat' },
+      ],
+    });
+
+    const res = await request(server).put('/api/environment').send({ id: 4 });
+
+    expect(asJson(res.body).persisted).toBe(true);
+    expect(harness.saved).toEqual([
+      {
+        instances: [
+          { name: 'boat', enabled: false },
+          expect.objectContaining({ host: 'boat.test', environmentId: 4 }),
+        ],
+      },
+    ]);
+    await instance.stop();
+  });
+
   it('selects anyway on a server that cannot save plugin options', async () => {
     twoEnvironments();
     const harness = createApp({ canSave: false });
