@@ -54,6 +54,10 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 - **A log read at once shows whole lines.** A line Docker hands over in two pieces
   came out as two, and a token split that way slipped past the masking. The live
   view already joined them; both now do it the same way.
+- **A broken first server no longer hands its entries to the second.** An allowlist
+  or watchdog entry with no server name means the first enabled one, but was
+  given to the first _valid_ one: a bad token on the boat's row opened a container
+  of the same name on another server to a Signal K PUT.
 - **Fetching an image without a tag fetches one image.** Docker's API reads a
   missing tag as _every_ tag, so `nginx` in the Fetch image box set off a
   download of the whole repository. It now means `latest`, as it does at a

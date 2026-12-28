@@ -381,6 +381,13 @@ export function normalizeConfig(raw: RawConfig | undefined): PluginConfig {
   const configuredName = (wanted: string): string | undefined =>
     instances.find((candidate) => candidate.name.toLowerCase() === wanted.toLowerCase())?.name;
 
+  // What an entry with no instance means: the first enabled row, as the form
+  // says, whether or not it could be used. Taken from the rows that survived, an
+  // entry for a broken first instance moved to the second, and opened to a PUT a
+  // container on a server nobody had listed.
+  const firstEnabled =
+    rawInstances.find((entry) => entry?.enabled !== false)?.name?.trim() || instances[0]!.name;
+
   // An allowlist, not a watch. Every entry is kept, whatever it names: an
   // allowlist is only consulted while it has entries, so removing one —
   // because it named a dropped instance, or a misspelled one — could remove
@@ -390,7 +397,7 @@ export function normalizeConfig(raw: RawConfig | undefined): PluginConfig {
   const putContainers: PluginConfig['control']['putContainers'] = [];
   for (const entry of raw?.control?.putContainers ?? []) {
     if (!entry.container) continue;
-    const wanted = entry.instance || (instances[0]?.name ?? 'local');
+    const wanted = entry.instance || firstEnabled;
     const instance = configuredName(wanted) ?? wanted;
     if (dropped.has(wanted.toLowerCase())) {
       problems.push(
@@ -407,7 +414,7 @@ export function normalizeConfig(raw: RawConfig | undefined): PluginConfig {
   const watchdog: PluginConfig['control']['watchdog'] = [];
   for (const entry of raw?.control?.watchdog ?? []) {
     if (!entry.container) continue;
-    const wanted = entry.instance || (instances[0]?.name ?? 'local');
+    const wanted = entry.instance || firstEnabled;
     const instance = configuredName(wanted) ?? wanted;
     // A watch on an instance that was dropped a moment ago is not a typo, and
     // failing here would undo the whole point of dropping it: the boat's own
