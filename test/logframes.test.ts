@@ -262,6 +262,22 @@ describe('toLines', () => {
     ]);
   });
 
+  it('joins a line Docker handed over in pieces, per stream', () => {
+    // Cut at the frame's edge, a token split across two reads was two halves,
+    // neither of which the redactor recognised.
+    expect(
+      toLines([
+        { stream: 'stdout', text: 'token=ptr_AAAA' },
+        { stream: 'stderr', text: 'bad\n' },
+        { stream: 'stdout', text: 'BBBB done\nlast' },
+      ]),
+    ).toEqual([
+      { stream: 'stderr', text: 'bad' },
+      { stream: 'stdout', text: 'token=ptr_AAAABBBB done' },
+      { stream: 'stdout', text: 'last' },
+    ]);
+  });
+
   it('drops the carriage return of CRLF output', () => {
     expect(toLines([{ stream: 'stdout', text: 'windows\r\n' }])).toEqual([
       { stream: 'stdout', text: 'windows' },

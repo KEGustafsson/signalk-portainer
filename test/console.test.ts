@@ -15,6 +15,8 @@ const mockSockets: { url: string; options: Record<string, unknown>; terminated: 
 let mockSocketStalls = false;
 /** When set, the socket fails the connection rather than opening it. */
 let mockSocketFails = false;
+/** What the shell says in the same read as the upgrade, before anyone listens. */
+let mockFirstFrame: string | undefined;
 
 jest.mock('ws', () => ({
   WebSocket: class {
@@ -26,7 +28,10 @@ jest.mock('ws', () => ({
       if (mockSocketFails) {
         setImmediate(() => this.handlers.get('error')?.(new Error('certificate has expired')));
       } else if (!mockSocketStalls) {
-        setImmediate(() => this.handlers.get('open')?.());
+        setImmediate(() => {
+          this.handlers.get('open')?.();
+          if (!this.paused) this.speak();
+        });
       }
     }
     private readonly record: { url: string; options: Record<string, unknown>; terminated: boolean };
@@ -35,8 +40,20 @@ jest.mock('ws', () => ({
       this.handlers.set(event, listener);
       return this;
     }
-    on(): this {
-      return this;
+    on(event: string, listener: (arg?: unknown) => void): this {
+      return this.once(event, listener);
+    }
+    private paused = false;
+    pause(): void {
+      this.paused = true;
+    }
+    resume(): void {
+      this.paused = false;
+      this.speak();
+    }
+    private speak(): void {
+      if (mockFirstFrame !== undefined) this.handlers.get('message')?.(mockFirstFrame);
+      mockFirstFrame = undefined;
     }
     send(): void {}
     close(): void {}
@@ -396,6 +413,17 @@ describe('openConsole', () => {
 
     expect(upstream.closed).toBeDefined();
     expect(limits.openCount).toBe(0);
+  });
+
+  it('shows the prompt that arrived together with the upgrade', async () => {
+    // One read can hold both the 101 and the shell's first bytes. Nothing was
+    // listening yet, so the terminal stayed blank until Enter was pressed.
+    mockFirstFrame = '/ # ';
+    const { tickets, connect } = setup({ realConnect: true });
+    const browser = await connect(tickets.mint(grant));
+    await new Promise((resolve) => setTimeout(resolve, 5));
+
+    expect(browser.sent).toEqual(['/ # ']);
   });
 
   it('carries the TLS settings as far as the socket it opens', async () => {

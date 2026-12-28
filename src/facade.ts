@@ -14,7 +14,7 @@ import { environmentHealth, environmentSupport } from './client';
 import type { PluginConfig } from './config';
 import { messageOf, PolicyError, PortainerError } from './errors';
 import { MASK, redactValue, Verbatim } from './redact';
-import { toLines, type LogFrame } from './logframes';
+import { LineSplitter, toLines, type LogFrame } from './logframes';
 import { InstanceRegistry, UnknownInstanceError } from './registry';
 import { isSelfContainer, type SelfContainer } from './self';
 import { stackHoldsSelf, stackOfContainer } from './stackguard';
@@ -305,13 +305,6 @@ export function containerRef(req: Request, method: string, path: string): string
  * one in production. The limit is enforced on what arrived instead.
  */
 const MAX_BODY_BYTES = 512 * 1024;
-
-/**
- * The longest piece of a line held while waiting for the line break that
- * ends it. Well above any log line worth reading, and far below what a
- * container writing without newlines could otherwise accumulate.
- */
-const MAX_HELD_LINE = 64 * 1024;
 
 /**
  * The plugin's own REST surface. Signal K authenticates the request before it
@@ -1247,35 +1240,7 @@ async function streamLogs(
     }, keepaliveMs);
     keepalive.unref?.();
 
-    // A frame is whatever Docker handed over in one read, and a line can be
-    // split across two of them — a TTY container's output arrives in
-    // network-sized chunks, and a non-TTY message longer than Docker's 16 KiB
-    // read buffer comes as two frames. So the tail of each frame is held
-    // until the line break that ends it arrives, per stream, since stdout
-    // and stderr interleave.
-    const partial: Record<LogFrame['stream'], string> = { stdout: '', stderr: '' };
-    const lines = (frame: LogFrame): LogFrame[] => {
-      const text = partial[frame.stream] + frame.text;
-      const pieces = text.split('\n');
-      let held = pieces.pop() ?? '';
-      // A line has to end somewhere. A container writing a very long line —
-      // or binary — would otherwise be held in memory for as long as it took
-      // to find a line break, which for a stream that never writes one is
-      // forever: nothing would reach the browser and the buffer would grow
-      // with every frame. Past this much, what is held is sent as a line.
-      while (held.length > MAX_HELD_LINE) {
-        pieces.push(held.slice(0, MAX_HELD_LINE));
-        held = held.slice(MAX_HELD_LINE);
-      }
-      partial[frame.stream] = held;
-      return toLines(pieces.map((piece) => ({ stream: frame.stream, text: `${piece}\n` })));
-    };
-    const remainder = (): LogFrame[] =>
-      (['stdout', 'stderr'] as const).flatMap((stream) => {
-        const text = partial[stream];
-        partial[stream] = '';
-        return text ? toLines([{ stream, text }]) : [];
-      });
+    const lines = new LineSplitter();
 
     const send = async (line: LogFrame): Promise<boolean> => {
       // Redacted like every other response body. The one-shot read goes
@@ -1295,7 +1260,7 @@ async function streamLogs(
 
     frames: for await (const frame of frames) {
       if (res.destroyed) break;
-      for (const line of lines(frame)) {
+      for (const line of lines.push(frame)) {
         if (!(await send(line))) break frames;
       }
     }
@@ -1304,7 +1269,7 @@ async function streamLogs(
     // last word, and goes out before the end is announced. Said rather than
     // left silent, or the browser reconnects into a loop.
     if (!res.destroyed) {
-      for (const line of remainder()) {
+      for (const line of lines.flush()) {
         if (!(await send(line))) break;
       }
     }

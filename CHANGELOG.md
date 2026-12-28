@@ -47,6 +47,13 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   stayed on the environment that had been left until its connection dropped.
 - **The status line recovers when the plugin does.** An error raised by one failed
   probe at startup stood until the next real outage.
+- **A console survives a slow link.** Heavy output over marina wifi queues ahead
+  of the ping that asks whether the browser is still there, and a browser busily
+  reading was taken for one that had gone. The shell's prompt is also no longer
+  lost when it arrives in the same packet as the connection.
+- **A log read at once shows whole lines.** A line Docker hands over in two pieces
+  came out as two, and a token split that way slipped past the masking. The live
+  view already joined them; both now do it the same way.
 - **Fetching an image without a tag fetches one image.** Docker's API reads a
   missing tag as _every_ tag, so `nginx` in the Fetch image box set off a
   download of the whole repository. It now means `latest`, as it does at a

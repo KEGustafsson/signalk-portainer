@@ -49,7 +49,7 @@ export class ConsoleSessions {
     this.open.clear();
   }
 
-  /** How many consoles are open; for tests and for the health report. */
+  /** How many consoles are open; for tests. */
   get size(): number {
     return this.open.size;
   }
