@@ -57,9 +57,9 @@
     "docs/images/plugin-config.png"
   ],
   "dependencies": {
-    "body-parser": "^1.20.6",
-    "undici": "^7.16.0",
-    "ws": "^8.18.0"
+    "body-parser": "^1.20.9",
+    "undici": "^7.30.5",
+    "ws": "^8.23.4"
   },
   "devDependencies": {
     "@signalk/server-api": "^2.31.1",

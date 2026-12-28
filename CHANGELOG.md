@@ -7,6 +7,14 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+### Security
+
+- **The runtime dependencies no longer admit versions with known advisories.**
+  `undici`, `ws` and `body-parser` had each gained one that an install could
+  still resolve to, among them a TLS-option flaw in undici's `Agent` — the class
+  this plugin builds to trust a Portainer's CA. The ranges now start at the fixed
+  releases, and the lockfile is refreshed within every other range.
+
 ### Fixed
 
 - **A stack write no longer reverts what it was meant to preserve.** Portainer's
