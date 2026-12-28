@@ -69,7 +69,11 @@ const READS: Record<string, unknown> = {
 /** The panel over a facade whose answers a test can take over, one by one. */
 const openPanel = async (
   tab: string,
-  own: (call: string, path: string) => Promise<Response> | undefined = () => undefined,
+  own: (
+    call: string,
+    path: string,
+    signal?: AbortSignal | null,
+  ) => Promise<Response> | undefined = () => undefined,
 ): Promise<string[]> => {
   const calls: string[] = [];
   global.fetch = jest.fn((input: string, init?: RequestInit) => {
@@ -77,7 +81,7 @@ const openPanel = async (
     const path = url.split('?')[0]!;
     const call = `${init?.method ?? 'GET'} ${url}`;
     calls.push(call);
-    return own(call, path) ?? Promise.resolve(answer(READS[path] ?? {}));
+    return own(call, path, init?.signal) ?? Promise.resolve(answer(READS[path] ?? {}));
   }) as unknown as typeof fetch;
   render(<AppPanel />);
   fireEvent.click(await screen.findByRole('tab', { name: tab }));
@@ -175,14 +179,23 @@ describe('a refusal', () => {
 });
 
 describe('leaving a Portainer', () => {
-  const onShore = (reply: () => Promise<Response>) => (call: string) =>
-    call.includes('instance=shore') && !call.includes('/control') ? reply() : undefined;
+  const onShore =
+    (reply: (signal?: AbortSignal | null) => Promise<Response>) =>
+    (call: string, _path: string, signal?: AbortSignal | null) =>
+      call.includes('instance=shore') && !call.includes('/control') ? reply(signal) : undefined;
 
   it('takes its rows along, rather than aiming their buttons at the next one', async () => {
     // Stack ids are small numbers: the one pressed here exists on both.
     await openPanel(
       'Stacks',
-      onShore(() => new Promise<Response>(() => undefined)),
+      // Never answers, but does let itself be called off: it was the read that
+      // was, reporting itself finished, that brought the old rows back.
+      onShore(
+        (signal) =>
+          new Promise<Response>((_resolve, reject) => {
+            signal?.addEventListener('abort', () => reject(new DOMException('', 'AbortError')));
+          }),
+      ),
     );
     expect(screen.getByText('alpha')).toBeInTheDocument();
 
