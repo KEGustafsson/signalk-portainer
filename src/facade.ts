@@ -673,7 +673,7 @@ export function registerRoutes(router: Router, deps: FacadeDeps): FacadeHandle {
       // Turning it off is the cure for exactly that, so it is never refused.
       if (enabling) await requireStackNotSelf(deps, client, id, 'enable auto-update on');
 
-      const state = await client.stackAutoUpdate(id, settings);
+      const { pollsElsewhere, ...state } = await client.stackAutoUpdate(id, settings);
       audit(
         deps,
         req,
@@ -682,7 +682,18 @@ export function registerRoutes(router: Router, deps: FacadeDeps): FacadeHandle {
         undefined,
         'stack',
       );
-      return { id, action: 'autoupdate', ok: true, autoUpdate: state };
+      return {
+        id,
+        action: 'autoupdate',
+        ok: true,
+        autoUpdate: state,
+        ...(pollsElsewhere
+          ? {
+              warning:
+                'This Portainer polls by the repository’s Source rather than by the stack, so the schedule was not changed: set or clear it under GitOps → Sources in Portainer',
+            }
+          : {}),
+      };
     }),
   );
 
@@ -698,26 +709,11 @@ export function registerRoutes(router: Router, deps: FacadeDeps): FacadeHandle {
       const update = readStackUpdate(req);
       // Same reason as redeploy: a prune deletes whatever the new file dropped.
       if (update.prune) requireDestructiveAllowed(deps);
-      const pruneNote = update.prune ? await pruneWarning(client) : undefined;
-      const result = await client.updateStack(id, update);
+      const warning = update.prune ? await pruneWarning(client) : undefined;
+      await client.updateStack(id, update);
 
       audit(deps, req, `update${update.prune ? ' --prune' : ''}`, String(id), undefined, 'stack');
-      const warnings = [
-        // Said out loud rather than left to be discovered when the webhook
-        // stops firing: Portainer drops auto-update on every stack update.
-        ...(result.autoUpdateRemoved
-          ? [
-              'Portainer removed this stack’s auto-update settings; its webhook URL no longer works and has to be recreated',
-            ]
-          : []),
-        ...(pruneNote ? [pruneNote] : []),
-      ];
-      return {
-        id,
-        action: 'update',
-        ok: true,
-        ...(warnings.length > 0 ? { warning: warnings.join('. ') } : {}),
-      };
+      return { id, action: 'update', ok: true, ...(warning ? { warning } : {}) };
     }),
   );
 
@@ -1481,31 +1477,10 @@ async function recreateContainer(
  * dropped service keep running was left to wonder which of them was wrong.
  */
 async function pruneWarning(client: PortainerClient): Promise<string | undefined> {
-  const capabilities = await client.capabilities().catch(() => undefined);
-  if (!capabilities || capabilities.swarm) return undefined;
-  const version = parseVersion(capabilities.portainerVersion);
-  if (!version || compareVersions(version, [2, 42, 0]) >= 0) return undefined;
-  return `Portainer ${capabilities.portainerVersion} ignores prune on a compose stack; services the file no longer names keep running until Portainer 2.42 or newer`;
-}
-
-/** `2.27.9` as numbers, or nothing for a version that does not read as one. */
-function parseVersion(value: string | undefined): number[] | undefined {
-  const match = /^v?(\d+)\.(\d+)(?:\.(\d+))?/.exec(value ?? '');
-  if (!match) return undefined;
-  return [Number(match[1]), Number(match[2]), Number(match[3] ?? '0')];
-}
-
-/**
- * Orders two version tuples: negative when the left is older, positive when it
- * is newer, zero when they are the same release. A missing segment counts as
- * zero, so `2.42` and `2.42.0` compare equal.
- */
-function compareVersions(left: number[], right: number[]): number {
-  for (let index = 0; index < Math.max(left.length, right.length); index += 1) {
-    const difference = (left[index] ?? 0) - (right[index] ?? 0);
-    if (difference !== 0) return difference;
-  }
-  return 0;
+  if (!(await client.olderThan(2, 42))) return undefined;
+  const { swarm, portainerVersion } = await client.capabilities();
+  if (swarm) return undefined;
+  return `Portainer ${portainerVersion} ignores prune on a compose stack; services the file no longer names keep running until Portainer 2.42 or newer`;
 }
 
 /** The stack id in the path, or a 400 that says what was wrong with it. */

@@ -136,16 +136,6 @@ export interface StackUpdate {
   pullImage?: boolean;
 }
 
-/** What an update changed beyond the file itself. */
-export interface StackUpdateResult {
-  /**
-   * True when the stack had a webhook or a polling interval, which Portainer
-   * discards on update and this request could not preserve.
-   */
-  autoUpdateRemoved: boolean;
-}
-
-/** A redeploy of a stack whose file lives in git; the file comes from there. */
 /**
  * What auto-update should look like after the write.
  *
@@ -172,6 +162,8 @@ export interface StackAutoUpdateState {
   webhook?: string;
   pullImage: boolean;
   force: boolean;
+  /** True when Portainer polls by the repository's Source, not by this stack. */
+  pollsElsewhere: boolean;
 }
 
 /**
@@ -185,6 +177,7 @@ export interface StackAutoUpdateState {
  */
 const MIN_AUTO_UPDATE_MS = 60_000;
 
+/** A redeploy of a stack whose file lives in git; the file comes from there. */
 export interface StackRedeploy {
   prune?: boolean;
   pullImage?: boolean;
@@ -454,11 +447,11 @@ interface RawInit {
   json?: unknown;
   timeoutMs?: number;
   /**
-   * Caller-owned lifetime, replacing the request timeout entirely.
+   * Caller-owned lifetime, replacing the deadline on the body.
    *
-   * A timeout aborts the whole exchange, body included, so a follow stream that
-   * is meant to stay open until the operator closes it cannot have one. The
-   * caller takes responsibility for ending it instead.
+   * A follow stream is meant to stay open until the operator closes it, so the
+   * caller takes responsibility for ending it. The handshake keeps its budget:
+   * a Portainer that accepts the connection and says nothing still fails.
    */
   signal?: AbortSignal;
 }
@@ -527,13 +520,15 @@ export class PortainerClient {
       // a follow stream on a container that prints hourly was torn down after
       // five quiet minutes and reconnected by the browser, forever, and a
       // deploy that legitimately took longer than that failed as unreachable
-      // while Portainer carried on and finished it. Both are off, so the
+      // while Portainer carried on and finished it. Both are off, and the
+      // connect budget is the instance's own rather than undici's 10s, so the
       // request's own signal is the only thing that ends it. An owned Agent
       // is also one the plugin can close: connections pooled in undici's
       // process-global dispatcher outlive the plugin stopping.
       this.dispatcher = new Agent({
         headersTimeout: 0,
         bodyTimeout: 0,
+        connectTimeout: this.timeoutMs,
         ...(configured && tls
           ? {
               connect: {
@@ -819,8 +814,10 @@ export class PortainerClient {
 
       pullImage: async (reference, registryId) => {
         const { name, tag } = splitImageReference(reference);
-        const query = new URLSearchParams({ fromImage: name });
-        if (tag) query.set('tag', tag);
+        // Never left out: asked for an image with no tag, Docker's API pulls
+        // every tag the repository has — `docker pull nginx` means `latest`
+        // only because the CLI fills it in.
+        const query = new URLSearchParams({ fromImage: name, tag: tag || 'latest' });
         const path = `${await this.dockerBase()}/images/create?${query.toString()}`;
         // The write budget: a pull is a download, and on a boat's uplink a
         // multi-hundred-megabyte image is minutes of it.
@@ -846,19 +843,24 @@ export class PortainerClient {
         // megabytes behind 5000 of them.
         const frames: LogFrame[] = [];
         let bytes = 0;
-        for await (const frame of readLogFrames(response, (chunk) => {
-          bytes += chunk;
-          if (bytes > MAX_LOG_BYTES) {
-            throw new PortainerError({
-              status: 413,
-              method: 'GET',
-              path,
-              message: `The log is larger than ${MAX_LOG_BYTES} bytes`,
-              hint: 'ask for fewer lines with ?tail=, or follow the stream instead',
-            });
+        try {
+          for await (const frame of readLogFrames(response, (chunk) => {
+            bytes += chunk;
+            if (bytes > MAX_LOG_BYTES) {
+              throw new PortainerError({
+                status: 413,
+                method: 'GET',
+                path,
+                message: `The log is larger than ${MAX_LOG_BYTES} bytes`,
+                hint: 'ask for fewer lines with ?tail=, or follow the stream instead',
+              });
+            }
+          })) {
+            frames.push(frame);
           }
-        })) {
-          frames.push(frame);
+        } catch (cause) {
+          if (cause instanceof PortainerError) throw cause;
+          throw PortainerError.fromTransport(cause, 'GET', path, this.baseUrl);
         }
         return frames;
       },
@@ -868,32 +870,7 @@ export class PortainerClient {
           options,
           true,
         )}`;
-        // The caller's signal governs the body, which is meant to stay open —
-        // but the handshake still needs a bound, or a Portainer that accepts
-        // the connection and then says nothing holds the request forever. The
-        // two are composed for the send and the timer cleared as soon as the
-        // response arrives, so only the caller can end it from then on.
-        //
-        // The abort carries a TimeoutError as its reason. A bare abort() is
-        // reported as the caller cancelling the request, which sends an
-        // operator whose Portainer is slow looking for a fault in their own
-        // browser.
-        const handshake = new AbortController();
-        const timer = setTimeout(
-          () => handshake.abort(timeoutError('the log stream handshake', this.timeoutMs)),
-          this.timeoutMs,
-        );
-        try {
-          const response = await this.send(
-            'GET',
-            path,
-            { signal: AbortSignal.any([signal, handshake.signal]) },
-            true,
-          );
-          return readLogFrames(response);
-        } finally {
-          clearTimeout(timer);
-        }
+        return readLogFrames(await this.send('GET', path, { signal }, true));
       },
 
       eventStream: async (signal) => {
@@ -903,22 +880,7 @@ export class PortainerClient {
         // and re-read the container list for each one.
         const filters = encodeURIComponent(JSON.stringify({ type: ['container'] }));
         const path = `${await this.dockerBase()}/events?filters=${filters}`;
-        const handshake = new AbortController();
-        const timer = setTimeout(
-          () => handshake.abort(timeoutError('the event stream handshake', this.timeoutMs)),
-          this.timeoutMs,
-        );
-        try {
-          const response = await this.send(
-            'GET',
-            path,
-            { signal: AbortSignal.any([signal, handshake.signal]) },
-            true,
-          );
-          return readEventLines(response);
-        } finally {
-          clearTimeout(timer);
-        }
+        return readEventLines(await this.send('GET', path, { signal }, true));
       },
 
       removeContainer: (id, opts = {}) =>
@@ -1002,8 +964,8 @@ export class PortainerClient {
     // unreachable Portainer shows itself. The body then gets its own, longer
     // deadline: holding both to the same 10s made a large answer over a slow
     // link fail as "no response", when Portainer had answered within a second
-    // and the bytes were still arriving. A caller-owned signal replaces both,
-    // since the caller has taken responsibility for ending the exchange.
+    // and the bytes were still arriving. A caller-owned signal replaces the
+    // second, since the caller has taken responsibility for ending the body.
     const budget = init.timeoutMs ?? this.readBudget(path);
     const controller = new AbortController();
     const handshake = setTimeout(
@@ -1411,6 +1373,17 @@ export class PortainerClient {
     });
   }
 
+  /** Whether Portainer predates a release; undefined when it will not say. */
+  async olderThan(major: number, minor: number): Promise<boolean | undefined> {
+    const version = await this.capabilities().then(
+      (capabilities) => capabilities.portainerVersion,
+      () => undefined,
+    );
+    const at = /^v?(\d+)\.(\d+)/.exec(version ?? '');
+    if (!at) return undefined;
+    return Number(at[1]) === major ? Number(at[2]) < minor : Number(at[1]) < major;
+  }
+
   /**
    * The capabilities above, plus whether Portainer has an update waiting.
    *
@@ -1571,6 +1544,7 @@ export class PortainerClient {
     if (!first) return undefined;
     const deadline = startedAt + this.writeTimeoutMs;
     let current = first;
+    let missed = 0;
     while (current.Status === StackStatus.Deploying) {
       if (performance.now() > deadline) {
         throw new PortainerError({
@@ -1582,8 +1556,20 @@ export class PortainerClient {
         });
       }
       await sleep(STACK_SETTLE_POLL_MS);
-      current = await this.stack(id);
+      try {
+        current = await this.stack(id);
+        missed = 0;
+      } catch (cause) {
+        // A poll that never arrived says nothing about the deploy, which is
+        // running on the other side of the link regardless. Several in a row
+        // say Portainer is gone, or this client has been closed.
+        const dropped = cause instanceof PortainerError && cause.status === 0;
+        if (!dropped || (missed += 1) >= STACK_SETTLE_MISSES) throw cause;
+      }
     }
+    // Before the outcome is judged: a failed deploy changed things too, and a
+    // list read while it ran would go on saying "deploying".
+    this.cache.invalidate(STACK_VOLATILE_KEYS);
     if (current.Status === StackStatus.Error) {
       const reason = lastDeploymentMessage(current);
       throw new PortainerError({
@@ -1595,7 +1581,6 @@ export class PortainerClient {
         ...(reason ? { body: reason } : {}),
       });
     }
-    this.cache.invalidate(STACK_VOLATILE_KEYS);
     return current;
   }
 
@@ -1629,7 +1614,7 @@ export class PortainerClient {
    * this request says so. A git stack is changed in git and brought over with
    * redeploy.
    */
-  async updateStack(id: number, update: StackUpdate): Promise<StackUpdateResult> {
+  async updateStack(id: number, update: StackUpdate): Promise<void> {
     const known = await this.ownStack(id, 'PUT', `/api/stacks/${id}`);
     const fromGit = (name: string): PortainerError =>
       new PortainerError({
@@ -1660,10 +1645,6 @@ export class PortainerClient {
       RepullImageAndRedeploy: update.pullImage === true,
     });
     await this.awaitStackSettled(id, answered, path, startedAt);
-    // Portainer's update handler clears AutoUpdate, and the request has no
-    // field that could have kept it. Reported rather than swallowed: a webhook
-    // that stops firing is otherwise discovered by it not firing.
-    return { autoUpdateRemoved: Boolean(stack.AutoUpdate?.Webhook ?? stack.AutoUpdate?.Interval) };
   }
 
   /**
@@ -1673,6 +1654,12 @@ export class PortainerClient {
    * its git create routes and nowhere else, and the route that changes it
    * afterwards refuses a stack with no repository config — with a 500 about
    * its own datastore, so the refusal is made here instead.
+   *
+   * From 2.44 the interval stored here schedules nothing: polling belongs to
+   * the repository's Source, which every stack from that repository shares and
+   * which this plugin therefore leaves alone. Portainer still reports it as the
+   * stack's own. `pollsElsewhere` says when that is so and the write concerned
+   * the interval, whether setting it or trying to stop it.
    *
    * That route rewrites a good deal more than auto-update. On every release
    * from 2.19 to the current one it assigns `ReferenceName`, `TLSSkipVerify`,
@@ -1733,9 +1720,10 @@ export class PortainerClient {
 
     // Kept rather than reissued: the URL is already configured wherever it
     // fires from, and turning polling on is no reason to break it. A new one
-    // is minted only when the stack has none.
+    // is minted only when the stack has none — which Portainer spells as an
+    // empty string on a stack that only polls.
     const webhook =
-      settings.webhook === true ? (stack.AutoUpdate?.Webhook ?? randomUUID()) : undefined;
+      settings.webhook === true ? stack.AutoUpdate?.Webhook || randomUUID() : undefined;
     const wanted = interval !== '' || webhook !== undefined;
     const autoUpdate = wanted
       ? {
@@ -1762,9 +1750,11 @@ export class PortainerClient {
     // No wait for the stack to settle, unlike the deploying writes: this one
     // stores settings and restarts the polling job. Nothing is redeployed, so
     // there is no container state to arrive.
+    const concernsPolling = interval !== '' || Boolean(stack.AutoUpdate?.Interval);
     return {
       ...(interval === '' ? {} : { interval }),
       ...(webhook === undefined ? {} : { webhook }),
+      pollsElsewhere: concernsPolling && (await this.olderThan(2, 44)) === false,
       // What the stack now has, not what was asked for: with neither trigger
       // on there is no record to carry them, so reporting them back would
       // describe a state Portainer is not in.
@@ -2289,6 +2279,8 @@ const MAX_EVENT_LINE_BYTES = 64 * 1024;
 
 /** How often a deploying stack is asked whether it has settled. */
 const STACK_SETTLE_POLL_MS = 2_000;
+/** How many of those in a row may fail to arrive before it is given up on. */
+const STACK_SETTLE_MISSES = 5;
 
 /** A deadline's abort reason, named so the transport hint calls it a timeout. */
 function timeoutError(what: string, budgetMs: number): DOMException {

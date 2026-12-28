@@ -579,6 +579,47 @@ describe('PortainerClient log streams', () => {
     );
   });
 
+  it('waits for an Edge tunnel as long as any other read does', async () => {
+    // Opening the tunnel takes the agent's next check-in. The streams had a
+    // handshake timer of their own, which did not know that.
+    agent
+      .get(BASE_URL)
+      .intercept({ path: '/api/endpoints?excludeSnapshots=true', method: 'GET' })
+      .reply(200, [{ ...fixtures.localEnvironment, Type: 4, EdgeCheckinInterval: 5 }]);
+    agent
+      .get(BASE_URL)
+      .intercept({ path: streamPath, method: 'GET' })
+      .reply(200, 'tunnelled\n')
+      .delay(200);
+
+    const client = createClient(agent, { timeoutMs: 50 });
+    const frames = await client.docker.logStream('abc', new AbortController().signal);
+
+    const text = [];
+    for await (const frame of frames) text.push(frame.text);
+    expect(text.join('')).toBe('tunnelled\n');
+  });
+
+  it('reports a one-shot read that dies midway as the link, not as a crash', async () => {
+    agent
+      .get(BASE_URL)
+      .intercept({ path: '/api/endpoints?excludeSnapshots=true', method: 'GET' })
+      .reply(200, [fixtures.localEnvironment]);
+    const client = createClient(agent);
+    await client.environmentId();
+    const body = new ReadableStream({
+      pull: (controller) => controller.error(new TypeError('terminated')),
+    });
+    jest
+      .spyOn(client as unknown as { send: () => Promise<Response> }, 'send')
+      .mockResolvedValue(new Response(body));
+
+    await expect(client.docker.logs('abc')).rejects.toMatchObject({
+      name: 'PortainerError',
+      status: 0,
+    });
+  });
+
   it('leaves the open stream to the caller once the handshake is through', async () => {
     agent
       .get(BASE_URL)

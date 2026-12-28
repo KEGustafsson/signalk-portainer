@@ -280,8 +280,7 @@ itself. A failed deploy leaves the editor open with the file still in it.
 
 A stack deployed from a repository is shown read-only, and the facade refuses a
 file deploy over it as well: deploying one would detach the stack from git, so
-change the file in git and redeploy instead. Updating a file-based stack drops
-any auto-update Portainer had on it, and the answer says so. `prune` is always
+change the file in git and redeploy instead. `prune` is always
 sent explicitly and defaults to off; turning it on needs **Allow destructive
 operations**, because pruning removes whatever the new file stopped naming.
 
@@ -724,6 +723,13 @@ accepts it only on a git-backed one — so a stack that has lost its repository
 config has nowhere for the setting to live, and the only route that could set
 it refuses that stack. The plugin refuses a file deploy over a git stack for
 this reason among others.
+
+From Portainer 2.44 the schedule belongs to the repository's **Source** rather
+than to the stack. Portainer still stores an interval set here and reports it
+back, but polls by the Source's, which every stack from that repository shares;
+so the plugin leaves it alone and says so in the answer. Set or clear it under
+**GitOps → Sources** in Portainer. That matters most when turning polling off
+for a stack that keeps redeploying itself. Webhooks still belong to the stack.
 
 ### Who may write
 

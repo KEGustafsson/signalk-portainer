@@ -31,6 +31,22 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   `[redacted]` over every password in a URL, token and JWT the stack held. The
   editor now gets what Portainer holds, and a write that carries the mask is
   refused.
+- **Fetching an image without a tag fetches one image.** Docker's API reads a
+  missing tag as _every_ tag, so `nginx` in the Fetch image box set off a
+  download of the whole repository. It now means `latest`, as it does at a
+  prompt.
+- **A webhook can be added to a stack that already polls.** Portainer reports the
+  webhook such a stack lacks as an empty string, which was kept as if it were
+  one: the box was ticked and no URL existed.
+- **Auto-update no longer claims a schedule Portainer 2.44 ignores.** Polling
+  moved to the repository's Source there. The answer now says the schedule was
+  not changed and where to change it, most importantly when turning it off.
+- **A deploy survives a dropped poll.** A deploy running in the background was
+  reported as an unreachable Portainer if a single check on it was lost, and a
+  failed one went on reading "deploying" for fifteen seconds.
+- **Log and event streams wait for an Edge tunnel** as long as every other read
+  does, a longer request timeout is no longer cut short at ten seconds while
+  connecting, and a log read that dies midway says the link failed.
 - **A wrong Portainer password says so.** Portainer answers that with a 422,
   which was passed on without the hint about the credential.
 - **A chosen environment is saved to the row it was chosen for.** With a parked,
