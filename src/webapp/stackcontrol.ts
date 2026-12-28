@@ -197,18 +197,22 @@ export function normalizeStacks(body: unknown): Stack[] {
   );
 }
 
-/** The compose file out of a facade response. */
-export function normalizeStackFile(body: unknown): string {
-  if (typeof body !== 'object' || body === null) return '';
-  const content = (body as { content?: unknown }).content;
-  return typeof content === 'string' ? content : '';
+/**
+ * The compose file and environment out of a facade response.
+ *
+ * Both from this answer, never the environment from the stack list: that one
+ * has its secrets masked, and deploying it back would store the mask.
+ */
+export function normalizeStackFile(body: unknown): { content: string; env: EnvVar[] } {
+  const { content, env } = (body ?? {}) as { content?: unknown; env?: unknown };
+  return { content: typeof content === 'string' ? content : '', env: envOf(env) };
 }
 
 /** A stack's environment, in the order Portainer holds it. */
-export function envOf(stack: Stack | undefined): EnvVar[] {
-  return (stack?.Env ?? [])
+export function envOf(env: unknown): EnvVar[] {
+  return (Array.isArray(env) ? (env as Partial<EnvVar>[]) : [])
     .filter((entry) => typeof entry?.name === 'string' && entry.name.length > 0)
-    .map((entry) => ({ name: entry.name, value: String(entry.value ?? '') }));
+    .map((entry) => ({ name: entry.name!, value: String(entry.value ?? '') }));
 }
 
 /**

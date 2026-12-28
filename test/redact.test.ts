@@ -47,11 +47,15 @@ describe('redactValue', () => {
         url: 'https://deploy:s3cr3t@git.example/boat.git',
         repository: 'https://ghp_AAAABBBBCCCC@git.example/boat.git',
         plain: 'https://git.example/boat.git',
+        userless: 'redis://:s3cr3t@cache:6379',
+        at: 'https://deploy:p@ss@git.example/boat.git',
       }),
     ).toEqual({
       url: 'https://deploy:[redacted]@git.example/boat.git',
       repository: 'https://[redacted]@git.example/boat.git',
       plain: 'https://git.example/boat.git',
+      userless: 'redis://:[redacted]@cache:6379',
+      at: 'https://deploy:[redacted]@git.example/boat.git',
     });
   });
 

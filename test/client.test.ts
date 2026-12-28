@@ -1,8 +1,53 @@
+import http from 'node:http';
+import type { AddressInfo } from 'node:net';
 import { Agent, setGlobalDispatcher, type MockAgent } from 'undici';
 import { PortainerClient, environmentHealth } from '../src/client';
 import { PortainerError } from '../src/errors';
 import * as fixtures from './fixtures';
 import { BASE_URL, createClient, createMockAgent, restoreGlobalDispatcher } from './support';
+
+/**
+ * Against real sockets: whether a redirect is followed, and with which headers,
+ * is undici's behaviour rather than something a MockAgent would reproduce.
+ */
+describe('PortainerClient and redirects', () => {
+  const servers: http.Server[] = [];
+  const listen = async (handler: http.RequestListener): Promise<string> => {
+    const server = http.createServer(handler);
+    servers.push(server);
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    return `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+  };
+
+  afterEach(() => {
+    for (const server of servers.splice(0)) server.close();
+  });
+
+  it.each([
+    ['an API key', { mode: 'apiKey', apiKey: 'ptr_secret' }],
+    ['a password', { mode: 'userPass', username: 'boat', password: 'hunter2' }],
+  ] as const)('never carries %s to where a redirect points', async (_what, auth) => {
+    // undici drops Authorization when the origin changes, but not X-API-Key,
+    // and a 307 posts the login body again. A proxy that wants a sign-in, or an
+    // http address that moved to https, is all it takes.
+    const elsewhere: string[] = [];
+    const other = await listen((req, res) => {
+      elsewhere.push(req.url ?? '');
+      res.end('{}');
+    });
+    const portainer = await listen((_req, res) => {
+      res.writeHead(307, { location: `${other}/login` }).end();
+    });
+    const client = new PortainerClient({ baseUrl: portainer, auth });
+
+    const error = await client.systemStatus().catch((cause: unknown) => cause);
+    client.close();
+
+    expect(elsewhere).toEqual([]);
+    expect((error as PortainerError).facadeStatus).toBe(502);
+    expect((error as PortainerError).hint).toContain('redirects');
+  });
+});
 
 describe('PortainerClient authentication', () => {
   let agent: MockAgent;

@@ -465,7 +465,7 @@ enabled instance (`/instances` and `/health` span them all, and
 | `GET /containers/:id/logs`                 | log lines (`?tail=` `?since=` `?timestamps=`)                                                         |
 | `GET /containers/:id/logs/stream`          | the same, live, as Server-Sent Events                                                                 |
 | `GET /stacks`                              | stacks belonging to this environment                                                                  |
-| `GET /stacks/:id/file`                     | the stack's compose file                                                                              |
+| `GET /stacks/:id/file`                     | the stack's compose file and environment, unmasked: this is what an editor writes back                |
 | `POST /stacks`                             | create from `content` or from `repositoryUrl`                                                         |
 | `POST /stacks/:id/:action`                 | `start` · `stop` · `redeploy` (`?prune=` needs destructive, `?pullImage=`)                            |
 | `PUT /stacks/:id`                          | deploy a new compose file and environment (`prune` needs destructive; refused for a git-backed stack) |
@@ -508,6 +508,11 @@ configuration, carrying its networks and volumes across, and with `?pullImage=tr
 it fetches the image first. It is how a container started by hand — outside any
 stack — is moved to a newer image, and it needs Portainer 2.19 or newer. A stack's
 containers are updated by redeploying the stack instead.
+
+Answers have the secrets in them masked as `[redacted]`: tokens, and passwords
+inside URLs. `GET /stacks/:id/file` is the exception, since a mask in the
+editor is what the next deploy would store. The stack list stays masked, and a
+write carrying `[redacted]` is refused rather than saved over the real value.
 
 `POST /stacks/:id/redeploy` takes `?prune=` and `?pullImage=` as before, and also
 a JSON body: `{ prune, pullImage, username, password }`. The credentials are for

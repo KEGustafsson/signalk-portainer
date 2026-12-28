@@ -132,19 +132,22 @@ describe('normalizeStacks', () => {
 
 describe('normalizeStackFile', () => {
   it('reads the file out of a response', () => {
-    expect(normalizeStackFile({ content: 'services:\n' })).toBe('services:\n');
+    expect(
+      normalizeStackFile({ content: 'services:\n', env: [{ name: 'TZ', value: 'UTC' }] }),
+    ).toEqual({ content: 'services:\n', env: [{ name: 'TZ', value: 'UTC' }] });
   });
 
   it('is empty for anything else', () => {
-    expect(normalizeStackFile({})).toBe('');
-    expect(normalizeStackFile(null)).toBe('');
-    expect(normalizeStackFile({ content: 42 })).toBe('');
+    const nothing = { content: '', env: [] };
+    expect(normalizeStackFile({})).toEqual(nothing);
+    expect(normalizeStackFile(null)).toEqual(nothing);
+    expect(normalizeStackFile({ content: 42, env: 'TZ=UTC' })).toEqual(nothing);
   });
 });
 
 describe('environment variables', () => {
   it('reads what the stack was deployed with', () => {
-    const rows = envOf(stack({ Env: [{ name: 'TZ', value: 'UTC' }] }));
+    const rows = envOf([{ name: 'TZ', value: 'UTC' }]);
     expect(rows).toEqual([{ name: 'TZ', value: 'UTC' }]);
   });
 

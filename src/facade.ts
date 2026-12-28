@@ -13,7 +13,7 @@ import type {
 import { environmentHealth, environmentSupport } from './client';
 import type { PluginConfig } from './config';
 import { messageOf, PolicyError, PortainerError } from './errors';
-import { redactValue } from './redact';
+import { MASK, redactValue, Verbatim } from './redact';
 import { toLines, type LogFrame } from './logframes';
 import { InstanceRegistry, UnknownInstanceError } from './registry';
 import { isSelfContainer, type SelfContainer } from './self';
@@ -458,7 +458,8 @@ export function registerRoutes(router: Router, deps: FacadeDeps): FacadeHandle {
       // its own copy, and the two had drifted: it accepted 0 and negative ids
       // that `stackId()` refuses.
       const id = stackId(req, 'GET', '/api/stacks/:id/file');
-      return { id, content: await client.stackFile(id) };
+      const { content, env } = await client.stackFile(id);
+      return { id, content: new Verbatim(content), env: new Verbatim(env) };
     }),
   );
 
@@ -1606,6 +1607,23 @@ function badRequest(method: string, path: string, message: string, hint?: string
 }
 
 /**
+ * Refuses text that carries this plugin's own mask.
+ *
+ * Most answers have their secrets masked, a stack's environment in the list
+ * among them. A caller that writes one of those back would replace the secret
+ * with the word standing in for it, and nothing could bring it back.
+ */
+function refuseMask(text: string, what: string, method: string, path: string): void {
+  if (!text.includes(MASK)) return;
+  throw badRequest(
+    method,
+    path,
+    `${what} contains ${MASK}, which stands in for a secret rather than being one`,
+    'read the file and its environment from GET /stacks/:id/file, which masks nothing',
+  );
+}
+
+/**
  * Environment variables out of an untrusted body.
  *
  * Absent and empty are different answers: absent means "leave the stack's
@@ -1642,6 +1660,7 @@ function readEnv(value: unknown, method: string, path: string): StackEnvVar[] | 
     if (/[\r\n]/.test(text)) {
       throw badRequest(method, path, `the value of ${pair.name} must not contain a line break`);
     }
+    refuseMask(text, `the value of ${pair.name}`, method, path);
     return { name: pair.name, value: text };
   });
 }
@@ -1663,6 +1682,7 @@ function readStackUpdate(req: Request): StackUpdate {
       'send { content, env?, prune?, pullImage? }',
     );
   }
+  refuseMask(payload.content, 'the compose file', 'PUT', path);
   const env = readEnv(payload.env, 'PUT', path);
   return {
     content: payload.content,
@@ -1816,6 +1836,7 @@ function readStackCreate(req: Request): StackFromString | StackFromRepository {
   const authentication = readAuthentication(payload, 'POST', path);
 
   if (hasContent) {
+    refuseMask(payload.content as string, 'the compose file', 'POST', path);
     return { name: payload.name, content: payload.content as string, ...(env ? { env } : {}) };
   }
   return {

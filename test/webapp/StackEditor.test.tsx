@@ -24,9 +24,10 @@ const gitStack: Stack = {
   GitConfig: { URL: 'https://example.test/boat/stacks', ReferenceName: 'refs/heads/main' },
 };
 
-const withFile = (content = 'services:\n  influxdb:\n') =>
+/** The file route's answer: unmasked, unlike the stack the list gave the editor. */
+const withFile = (content = 'services:\n  influxdb:\n', env = fileStack.Env) =>
   jest.fn(() =>
-    Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve({ content }) }),
+    Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve({ content, env }) }),
   );
 
 const renderEditor = (
@@ -63,6 +64,27 @@ describe('StackEditor', () => {
     );
     expect(screen.getByLabelText('Variable 1 name')).toHaveValue('TZ');
     expect(screen.getByLabelText('Variable 1 value')).toHaveValue('Europe/Helsinki');
+  });
+
+  it('edits the environment the file came with, not the masked one in the list', async () => {
+    const user = userEvent.setup();
+    const { onDeploy } = renderEditor({
+      target: {
+        kind: 'existing',
+        stack: { ...fileStack, Env: [{ name: 'KEY', value: '[redacted]' }] },
+      },
+      fetch: withFile(undefined, [{ name: 'KEY', value: 'ptr_real' }]) as unknown as typeof fetch,
+    });
+    // Nothing typed before the read lands could survive it.
+    expect(screen.getByLabelText('Compose file')).toHaveAttribute('readonly');
+    await waitFor(() => expect(screen.getByLabelText('Variable 1 value')).toHaveValue('ptr_real'));
+
+    await user.type(screen.getByLabelText('Compose file'), '  web:\n');
+    await user.click(screen.getByRole('button', { name: 'Deploy' }));
+
+    expect((onDeploy.mock.calls[0]?.[0] as StackDeployment).env).toEqual([
+      { name: 'KEY', value: 'ptr_real' },
+    ]);
   });
 
   it('asks the selected instance for the file', async () => {
@@ -242,7 +264,10 @@ describe('StackEditor', () => {
       // operator carried on typing into a different variable than the one they
       // meant.
       const user = userEvent.setup();
-      renderEditor({ target: { kind: 'existing', stack: twoVars } });
+      renderEditor({
+        target: { kind: 'existing', stack: twoVars },
+        fetch: withFile(undefined, twoVars.Env) as unknown as typeof fetch,
+      });
       await waitFor(() =>
         expect(screen.getByLabelText('Compose file')).toHaveValue('services:\n  influxdb:\n'),
       );

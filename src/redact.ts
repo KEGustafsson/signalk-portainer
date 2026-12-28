@@ -11,9 +11,31 @@ const TOKEN_PATTERNS: readonly RegExp[] = [
   // and a git repository address for a stack carries as often as not. The
   // password is optional because the common form for a forge token is
   // `https://<token>@host` with no colon at all, and that whole userinfo is
-  // the secret rather than half of it.
-  /(\b[a-z][a-z0-9+.-]*:\/\/)([^/@\s:]+)(?::([^/@\s]+))?@/gi,
+  // the secret rather than half of it. The user is optional too, because that
+  // is how redis is addressed, and the password runs to the last `@`: a literal
+  // one inside it is accepted by browsers and by Go alike.
+  /(\b[a-z][a-z0-9+.-]*:\/\/)([^/@\s:]*)(?::([^/\s]+))?@/gi,
 ];
+
+/** What stands in for a secret. Never a value to be sent anywhere. */
+export const MASK = '[redacted]';
+
+/**
+ * Text that leaves unmasked, because what comes back is written over the
+ * original: a compose file or a stack's environment, opened in an editor. Masked
+ * on the way out, the mask is what the next deploy would store.
+ *
+ * `redactValue` passes over anything that is not a plain object, and JSON
+ * serializes this as the value it holds, so exempting one field takes nothing
+ * more than wrapping it.
+ */
+export class Verbatim<T> {
+  constructor(private readonly value: T) {}
+
+  toJSON(): T {
+    return this.value;
+  }
+}
 
 /**
  * How each pattern is replaced. The URL one keeps the scheme, and keeps the
@@ -21,10 +43,10 @@ const TOKEN_PATTERNS: readonly RegExp[] = [
  * password is a token, and naming it would be publishing it.
  */
 const REPLACEMENTS: readonly (string | ((...groups: string[]) => string))[] = [
-  '[redacted]',
-  '[redacted]',
+  MASK,
+  MASK,
   (_match: string, scheme: string, user: string, password?: string) =>
-    password === undefined ? `${scheme}[redacted]@` : `${scheme}${user}:[redacted]@`,
+    password === undefined ? `${scheme}${MASK}@` : `${scheme}${user}:${MASK}@`,
 ];
 
 /**
@@ -62,7 +84,7 @@ function isPlainObject(value: object): boolean {
 /** Replaces anything that looks like a credential in free text. */
 export function redactText(input: string): string {
   return TOKEN_PATTERNS.reduce((text, pattern, index) => {
-    const replacement = REPLACEMENTS[index] ?? '[redacted]';
+    const replacement = REPLACEMENTS[index] ?? MASK;
     return typeof replacement === 'string'
       ? text.replace(pattern, replacement)
       : text.replace(pattern, replacement);
@@ -108,7 +130,7 @@ export function redactValue<T>(value: T, seen: WeakSet<object> = new WeakSet()):
     out[key] = isSecretKey(key)
       ? item === '' || item === undefined || item === null
         ? item
-        : '[redacted]'
+        : MASK
       : redactValue(item, seen);
   }
   seen.delete(object);

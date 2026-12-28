@@ -9,6 +9,14 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Security
 
+- **A redirect is no longer followed.** The API key went along to whatever host
+  the redirect named, and in username/password mode so could the login itself. A
+  redirected write also arrived as a read that changed nothing and was reported
+  as done. An address that redirects is now an error that says so: set it to
+  where Portainer itself answers.
+- **More of a URL's credentials are masked.** A password containing `@`, one
+  with no user in front of it as redis writes them, and one cut in half where a
+  long answer was truncated all used to show.
 - **The three packages the plugin depends on start at their fixed releases.**
   `undici`, `ws` and `body-parser` had each gained an advisory that an install
   could still resolve to, among them a TLS-option flaw in undici's `Agent` — the
@@ -17,6 +25,14 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Fixed
 
+- **Editing a stack no longer replaces its secrets with `[redacted]`.** The
+  compose file and environment were masked on their way to the editor like any
+  other answer, and Deploy sent the mask back: changing one image tag stored
+  `[redacted]` over every password in a URL, token and JWT the stack held. The
+  editor now gets what Portainer holds, and a write that carries the mask is
+  refused.
+- **A wrong Portainer password says so.** Portainer answers that with a 422,
+  which was passed on without the hint about the credential.
 - **A chosen environment is saved to the row it was chosen for.** With a parked,
   disabled row of the same name above the running one, the choice was written to
   the parked row and reported as saved, then forgotten at the next restart. A

@@ -90,7 +90,7 @@ export function StackEditor({
   const [name, setName] = useState(existing?.Name ?? '');
   const [source, setSource] = useState<'file' | 'repository'>('file');
   const [content, setContent] = useState('');
-  const [env, setEnv] = useState<EnvRow[]>(() => withKeys(envOf(existing)));
+  const [env, setEnv] = useState<EnvRow[]>(() => withKeys(envOf(existing?.Env)));
   const [repositoryUrl, setRepositoryUrl] = useState(existing?.GitConfig?.URL ?? '');
   const [reference, setReference] = useState(existing?.GitConfig?.ReferenceName ?? '');
   const [composeFile, setComposeFile] = useState(existing?.GitConfig?.ConfigFilePath ?? '');
@@ -101,7 +101,7 @@ export function StackEditor({
   const [loading, setLoading] = useState(existing !== undefined);
   const [loadError, setLoadError] = useState<ApiError | undefined>(undefined);
   /** What the file and environment were when they were read, for the diff. */
-  const original = useRef({ content: '', env: envOf(existing) });
+  const original = useRef({ content: '', env: envOf(existing?.Env) });
 
   /** True once Close was pressed with work in the editor, before it is thrown away. */
   const [confirmingClose, setConfirmingClose] = useState(false);
@@ -118,8 +118,9 @@ export function StackEditor({
     apiGet<unknown>(`/stacks/${existing.Id}/file`, instance, controller.signal)
       .then((body) => {
         const file = normalizeStackFile(body);
-        original.current = { content: file, env: envOf(existing) };
-        setContent(file);
+        original.current = file;
+        setContent(file.content);
+        setEnv(withKeys(file.env));
         setLoading(false);
       })
       .catch((cause: unknown) => {
@@ -181,6 +182,10 @@ export function StackEditor({
     document.addEventListener('keydown', onKey);
     return () => document.removeEventListener('keydown', onKey);
   }, [busy, confirmingClose, requestClose]);
+
+  // Until the read lands, what is on screen is the masked copy from the stack
+  // list, and the read is about to replace it along with anything typed over it.
+  const readOnly = fromGit || !canDeploy || loading || loadError !== undefined;
 
   const problem = target.kind === 'new' ? nameProblem(name) : undefined;
   // A variable the stack would be deployed without is a refusal, not a
@@ -408,7 +413,7 @@ export function StackEditor({
                   className="form-control form-control-sm font-monospace"
                   rows={16}
                   spellCheck={false}
-                  readOnly={fromGit || !canDeploy || loadError !== undefined}
+                  readOnly={readOnly}
                   value={loading ? '' : content}
                   placeholder={
                     loading
@@ -422,11 +427,7 @@ export function StackEditor({
               </div>
             )}
 
-            <EnvEditor
-              rows={env}
-              readOnly={fromGit || !canDeploy || loadError !== undefined}
-              onChange={setEnv}
-            />
+            <EnvEditor rows={env} readOnly={readOnly} onChange={setEnv} />
 
             {!fromGit ? (
               <div className="d-flex gap-3 mt-3">

@@ -1016,6 +1016,10 @@ export class PortainerClient {
         method,
         headers,
         body: init.json === undefined ? undefined : JSON.stringify(init.json),
+        // Never followed: the API key would go to whatever host a redirect
+        // names, and a redirected POST arrives as a GET that changes nothing
+        // and reads as success.
+        redirect: 'manual',
         signal: init.signal ? AbortSignal.any([init.signal, controller.signal]) : controller.signal,
         ...(this.dispatcher ? { dispatcher: this.dispatcher } : {}),
       })) as unknown as Response;
@@ -1129,6 +1133,7 @@ export class PortainerClient {
         method: 'POST',
         headers: { 'content-type': 'application/json', accept: 'application/json' },
         body: JSON.stringify({ Username: this.auth.username, Password: this.auth.password }),
+        redirect: 'manual',
         signal: AbortSignal.timeout(this.timeoutMs),
         ...(this.dispatcher ? { dispatcher: this.dispatcher } : {}),
       })) as unknown as Response;
@@ -1488,12 +1493,17 @@ export class PortainerClient {
   }
 
   /**
-   * The compose or manifest file for a stack, as text.
+   * A stack's compose or manifest file and the environment it is deployed with,
+   * both as Portainer holds them now: this is what an editor writes back.
    */
-  async stackFile(id: number): Promise<string> {
-    await this.ownStack(id, 'GET', `/api/stacks/${id}/file`);
-    const payload = await this.json<{ StackFileContent?: string }>('GET', `/api/stacks/${id}/file`);
-    return payload.StackFileContent ?? '';
+  async stackFile(id: number): Promise<{ content: string; env: StackEnvVar[] }> {
+    const path = `/api/stacks/${id}/file`;
+    await this.ownStack(id, 'GET', path);
+    const [stack, payload] = await Promise.all([
+      this.stack(id),
+      this.json<{ StackFileContent?: string }>('GET', path),
+    ]);
+    return { content: payload.StackFileContent ?? '', env: pairs(stack.Env ?? []) };
   }
 
   /**

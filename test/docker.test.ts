@@ -353,13 +353,16 @@ describe('PortainerClient stacks', () => {
     expect(stacks.map((s) => s.Name)).toEqual(['signalk', 'from-git']);
   });
 
-  /** stackFile resolves ownership first, so both calls are always needed. */
+  /** stackFile resolves ownership first, then reads the stack itself. */
   const interceptOwnership = () => {
     const pool = agent.get(BASE_URL);
     pool
       .intercept({ path: '/api/endpoints?excludeSnapshots=true', method: 'GET' })
       .reply(200, [fixtures.localEnvironment]);
     pool.intercept({ path: '/api/stacks', method: 'GET' }).reply(200, fixtures.stacks);
+    pool
+      .intercept({ path: '/api/stacks/3', method: 'GET' })
+      .reply(200, { ...fixtures.stacks[0], Env: [{ name: 'TZ', value: 'UTC' }] });
     return pool;
   };
 
@@ -369,14 +372,17 @@ describe('PortainerClient stacks', () => {
       .reply(200, { StackFileContent: 'services:\n  influxdb:\n' });
 
     const client = createClient(agent);
-    await expect(client.stackFile(3)).resolves.toContain('influxdb');
+    await expect(client.stackFile(3)).resolves.toEqual({
+      content: 'services:\n  influxdb:\n',
+      env: [{ name: 'TZ', value: 'UTC' }],
+    });
   });
 
-  it('returns an empty string when Portainer omits the file content', async () => {
+  it('returns an empty file when Portainer omits the file content', async () => {
     interceptOwnership().intercept({ path: '/api/stacks/3/file', method: 'GET' }).reply(200, {});
 
     const client = createClient(agent);
-    await expect(client.stackFile(3)).resolves.toBe('');
+    await expect(client.stackFile(3)).resolves.toMatchObject({ content: '' });
   });
 
   it('refuses a stack belonging to another environment', async () => {

@@ -35,11 +35,40 @@ describe('PortainerError.facadeStatus', () => {
     // Docker's "already in that state" is claimed as success by the lifecycle
     // calls, so a 304 arriving here is a bug in this plugin — and a browser
     // told 304 renders its cached copy and never sees the JSON explaining it.
-    expect(build(304).facadeStatus).toBe(500);
+    expect(build(304).facadeStatus).toBe(502);
+  });
+
+  it('treats a redirect as a gateway that is not Portainer', () => {
+    expect(build(302).facadeStatus).toBe(502);
+    expect(PortainerError.hintFor(302, 'apiKey')).toContain('redirects');
+  });
+
+  it('reads 422 on the login route as the rejected password it is', () => {
+    const login = new PortainerError({
+      status: 422,
+      method: 'POST',
+      path: '/api/auth',
+      message: 'm',
+    });
+    expect(login.facadeStatus).toBe(502);
+    expect(PortainerError.hintFor(422, 'userPass', '/api/auth')).toContain('was rejected');
+    // Anywhere else it is a request Portainer could not process.
+    expect(build(422).facadeStatus).toBe(422);
   });
 });
 
 describe('PortainerError.fromResponse', () => {
+  it('redacts before it truncates, so a cut cannot expose half a credential', async () => {
+    const text = `${'x'.repeat(480)} https://u:secretpassword@h/`;
+    const error = await PortainerError.fromResponse(
+      { status: 400, text: () => Promise.resolve(text) },
+      'GET',
+      '/x',
+      'apiKey',
+    );
+    expect(error.body).not.toContain('secret');
+  });
+
   it('redacts and truncates the upstream body', async () => {
     const error = await PortainerError.fromResponse(
       { status: 400, text: () => Promise.resolve(`denied ptr_${'a'.repeat(600)}`) },
