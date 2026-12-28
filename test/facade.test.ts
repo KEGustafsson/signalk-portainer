@@ -1882,6 +1882,17 @@ describe('facade error mapping', () => {
   });
 });
 
+describe('GET /control', () => {
+  it('names the environment, so an open panel can tell it has been switched', async () => {
+    const registry = new InstanceRegistry(config);
+    registry.get('boat').selectEnvironment(4);
+
+    const res = await request(buildApp(registry)).get('/api/control');
+
+    expect(asJson(res.body).environment).toEqual({ id: 4 });
+  });
+});
+
 describe('instanceParam', () => {
   it('reads a non-empty ?instance= and otherwise falls back to the default', () => {
     expect(instanceParam({ query: { instance: 'shore' } } as never)).toBe('shore');

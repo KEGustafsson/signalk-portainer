@@ -896,10 +896,13 @@ export function registerRoutes(router: Router, deps: FacadeDeps): FacadeHandle {
    */
   router.get(
     '/api/control',
-    handle(deps, () => {
+    handle(deps, (req, registry) => {
       const control = deps.config()?.control;
       const self = deps.self();
       return {
+        // So that a panel left open learns of a switch made from another one,
+        // instead of listing one Docker host under the name of the last.
+        environment: registry.get(instanceParam(req)).describeSelf().environment,
         allowPutControl: control?.allowPutControl ?? false,
         allowDestructive: control?.allowDestructive ?? false,
         allowSelfManagement: control?.allowSelfManagement ?? false,

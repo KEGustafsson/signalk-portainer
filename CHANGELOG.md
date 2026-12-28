@@ -58,6 +58,28 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   or watchdog entry with no server name means the first enabled one, but was
   given to the first _valid_ one: a bad token on the boat's row opened a container
   of the same name on another server to a Signal K PUT.
+- **Switching server no longer aims one Portainer's rows at another.** Until the new
+  server answered, the old one's table stayed up with live buttons, and stack
+  ids are small numbers: Start on a stack of the boat's started whichever stack
+  had that number ashore. If the new server was down, its picker offered the old
+  one's environments, and leaving in the middle of an environment switch locked
+  the panel until it was reloaded.
+- **Ctrl+] leaves a running shell.** The terminal answered the key itself, so it
+  reached the shell and never the dialog, and a console could not be left by
+  keyboard. It also works on layouts with no `]` key of their own.
+- **A long deploy or pull is no longer reported as a lost connection.** The panel gave
+  up after thirty seconds on work it allows five minutes, and offered to send it
+  again while the first was still running.
+- **An answer is shown where it belongs.** One finished stack action re-enabled the
+  buttons of another still running, a slow delete closed the confirmation of a
+  different row, a refused one left its dialog up with the reason hidden behind it,
+  and a pull that failed after its dialog was closed said nothing at all.
+- **Portainer's own explanation is shown everywhere a failure is**, the stack editor
+  included, where "yaml: line 5" is the part that helps.
+- **A failed deploy reads as failed** rather than inactive, and is offered Stop
+  instead of the Start Portainer refuses. **Pull images again** is enough to deploy an
+  unchanged file, pruning is offered only where it is allowed, and an open panel
+  notices an environment switch made from another browser.
 - **Fetching an image without a tag fetches one image.** Docker's API reads a
   missing tag as _every_ tag, so `nginx` in the Fetch image box set off a
   download of the whole repository. It now means `latest`, as it does at a

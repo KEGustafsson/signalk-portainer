@@ -33,11 +33,8 @@ const control = (overrides: Partial<ControlState> = {}): ControlState => ({
   allowSelfManagement: false,
   console: { available: true },
   self: {
-    inContainer: true,
     identified: true,
     shortId: 'aaaabbbbcccc',
-    source: 'cgroup',
-    protectionActive: true,
   },
   ...overrides,
 });
@@ -48,11 +45,13 @@ describe('normalizeControl', () => {
       allowPutControl: true,
       allowDestructive: true,
       allowSelfManagement: false,
-      self: { inContainer: true, identified: true, shortId: 'abc', source: 'cgroup' },
+      self: { identified: true, shortId: 'abc' },
+      environment: { id: 4 },
     });
 
     expect(state).toMatchObject({ allowPutControl: true, allowDestructive: true });
     expect(state?.self.shortId).toBe('abc');
+    expect(state?.environment).toBe(4);
   });
 
   it('treats anything missing as not allowed rather than as permission', () => {
@@ -63,14 +62,7 @@ describe('normalizeControl', () => {
       allowDestructive: false,
       allowSelfManagement: false,
       console: { available: false },
-      self: {
-        inContainer: false,
-        identified: false,
-        shortId: undefined,
-        source: 'none',
-        protectionActive: false,
-        warning: undefined,
-      },
+      self: { identified: false, shortId: undefined, warning: undefined },
     });
   });
 
@@ -147,6 +139,8 @@ describe('actionsFor', () => {
     expect(actionsFor(container({ State: 'exited' }))).toEqual(['start', 'remove']);
     // A restarting container is on its way up, so it is treated as running.
     expect(actionsFor(container({ State: 'restarting' }))).toContain('stop');
+    // But Docker will not freeze it between two starts.
+    expect(actionsFor(container({ State: 'restarting' }))).not.toContain('pause');
   });
 
   it('offers a paused container the way out, and not what Docker would refuse', () => {

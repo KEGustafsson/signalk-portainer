@@ -17,11 +17,8 @@ const control = (overrides: Partial<ControlState> = {}): ControlState => ({
   allowSelfManagement: false,
   console: { available: true },
   self: {
-    inContainer: true,
     identified: true,
     shortId: 'a1b2c3d4e5f6',
-    source: 'cgroup',
-    protectionActive: true,
   },
   ...overrides,
 });
@@ -129,10 +126,10 @@ describe('commandFor', () => {
 });
 
 describe('normalizeTicket', () => {
-  it('reads the ticket, the session and the command', () => {
+  it('reads the ticket and the session', () => {
     expect(
       normalizeTicket({ id: 'abc', ticket: 'tkt', session: 'ses', command: ['/bin/sh'] }),
-    ).toEqual({ ticket: 'tkt', session: 'ses', command: ['/bin/sh'] });
+    ).toEqual({ ticket: 'tkt', session: 'ses' });
   });
 
   it('is nothing without both handles', () => {
@@ -147,14 +144,6 @@ describe('normalizeTicket', () => {
     expect(normalizeTicket(undefined)).toBeUndefined();
     expect(normalizeTicket('tkt')).toBeUndefined();
     expect(normalizeTicket(null)).toBeUndefined();
-  });
-
-  it('takes a missing or misshapen command as no command', () => {
-    expect(normalizeTicket({ ticket: 'tkt', session: 'ses' })?.command).toEqual([]);
-    expect(normalizeTicket({ ticket: 'tkt', session: 'ses', command: 'sh' })?.command).toEqual([]);
-    expect(
-      normalizeTicket({ ticket: 'tkt', session: 'ses', command: ['/bin/sh', 7] })?.command,
-    ).toEqual(['/bin/sh']);
   });
 });
 

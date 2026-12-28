@@ -165,10 +165,31 @@ describe('apiSend', () => {
     );
   });
 
-  it('gives up on a request that never answers, rather than leaving a dead button', async () => {
-    // Nothing behind a mutation heals it: reads abort their predecessor every
-    // ten seconds, but a stalled POST holds the row's buttons disabled until
-    // the browser's own TCP timeout — minutes — with no error and no way back.
+  it('gives a change as long as the server does', async () => {
+    // A deploy or a pull is minutes of work, and the plugin always answers when
+    // its own budget runs out. Given up on at thirty seconds, one that was going
+    // fine read as a lost connection, with the button live to send it twice.
+    jest.useFakeTimers();
+    try {
+      let answer!: (response: Response) => void;
+      fetchMock.mockImplementation((_url: string, init?: RequestInit) => {
+        init?.signal?.addEventListener('abort', () => {
+          throw new Error('the panel gave up first');
+        });
+        return new Promise<Response>((resolve) => (answer = resolve));
+      });
+
+      const pending = apiSend('PUT', '/stacks/3', 'boat', undefined, {});
+      await jest.advanceTimersByTimeAsync(10 * 60_000);
+      answer(asResponse({ ok: true, status: 200, json: () => Promise.resolve({ ok: true }) }));
+
+      await expect(pending).resolves.toEqual({ ok: true });
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  it('gives up on a read that never answers, rather than loading forever', async () => {
     jest.useFakeTimers();
     try {
       fetchMock.mockImplementation((_url: string, init?: RequestInit) => {
@@ -180,7 +201,7 @@ describe('apiSend', () => {
         });
       });
 
-      const pending = apiSend('POST', '/containers/abc/stop').catch((cause: unknown) => cause);
+      const pending = apiGet('/containers').catch((cause: unknown) => cause);
       await jest.advanceTimersByTimeAsync(30_000);
       const error = (await pending) as ApiError;
 
@@ -215,7 +236,7 @@ describe('apiSend', () => {
         ),
       );
 
-      const pending = apiSend('POST', '/containers/abc/stop').catch((cause: unknown) => cause);
+      const pending = apiGet('/containers').catch((cause: unknown) => cause);
       await jest.advanceTimersByTimeAsync(30_000);
       const error = (await pending) as ApiError;
 

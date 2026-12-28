@@ -11,18 +11,18 @@ import type {
   DockerVolume,
   Stack,
 } from '../types';
-import { ApiError, apiGet, apiSend } from './api';
+import { apiGet, apiSend, asApiError, isAbort, type ApiError } from './api';
 import { ConfirmDialog, type ConfirmRequest } from './ConfirmDialog';
 import { ConsoleDialog } from './ConsoleDialog';
 import { ImageDeleteDialog } from './ImageDeleteDialog';
 import { ImagePruneDialog } from './ImagePruneDialog';
-import { ImagePullDialog, type RegistryOption } from './ImagePullDialog';
-import { PanelBoundary } from './PanelBoundary';
+import { ImagePullDialog } from './ImagePullDialog';
 import { LogViewer } from './LogViewer';
+import { Banner, Failure, OutcomeNote, type Outcome } from './Outcome';
+import { PanelBoundary } from './PanelBoundary';
 import { StackAutoUpdateDialog } from './StackAutoUpdateDialog';
 import { StackConfirmDialog, type ConfirmableStackAction } from './StackConfirmDialog';
-import { StackDeleteDialog } from './StackDeleteDialog';
-import { StackEditor, type StackDeployment, type StackTarget } from './StackEditor';
+import { StackEditor, type StackTarget } from './StackEditor';
 import { STACK_CONTROL_DISABLED, normalizeStacks, type StackAction } from './stackcontrol';
 import {
   actionLabel,
@@ -48,6 +48,7 @@ import {
   ServicesTable,
   StacksTable,
   VolumesTable,
+  stackKey,
   type ContainerActionsProps,
   type EnvironmentActionsProps,
   type EnvironmentRow,
@@ -69,15 +70,41 @@ const POLL_INTERVAL_MS = 10_000;
 const POLL_BACKOFF_CEILING_MS = 60_000;
 
 /**
- * What `busyId` holds while a prune is in flight.
- *
- * A prune has no row to be busy on, and every other id in that slot is a
- * container or an image id — hex, or `sha256:` and hex. Nothing Docker names
- * can collide with this.
+ * What is busy when it is not a row. Every other id in that set is a container's
+ * or an image's — hex, or `sha256:` and hex — or a stack's under `stackKey`, so
+ * nothing can collide with these.
  */
-const PRUNE_BUSY_KEY = 'images:prune';
-const PULL_BUSY_KEY = 'images:pull';
-const AUTO_UPDATE_BUSY_KEY = 'stacks:autoupdate';
+const PRUNE = 'images:prune';
+const PULL = 'images:pull';
+const SWITCHING = 'environment:switch';
+
+/** The dialog that is open. One at a time, since each covers the panel. */
+type OpenDialog =
+  | { kind: 'logs' | 'console'; container: DockerContainer }
+  | { kind: 'container'; request: ConfirmRequest }
+  | { kind: 'editor'; target: StackTarget }
+  | { kind: 'stack'; stack: Stack; action: ConfirmableStackAction }
+  | { kind: 'autoupdate'; stack: Stack }
+  | { kind: 'image'; image: DockerImage }
+  | { kind: 'prune' | 'pull' };
+
+/** Something to change, and what the panel does around it. */
+interface Operation {
+  /** What is held busy until it is over; see `busyIds`. */
+  key: string;
+  send: () => Promise<unknown>;
+  /** What to say once it worked. */
+  done: (body: unknown) => string;
+  /** The dialog it was asked from. */
+  from?: OpenDialog;
+  /**
+   * Whether that dialog outlives the answer, and so shows it. One that only asked
+   * for confirmation has nothing left to say either way.
+   */
+  stays?: 'on failure' | 'always';
+  /** Whether it changes what the images cost. */
+  usage?: boolean;
+}
 
 interface InstanceSummary {
   name: string;
@@ -168,7 +195,6 @@ function Panel(): ReactElement {
   // environments and nobody has chosen one. undefined means the question has
   // not been asked yet.
   const [environment, setEnvironment] = useState<number | null | undefined>(undefined);
-  const [switching, setSwitching] = useState(false);
   const [capabilities, setCapabilities] = useState<Capabilities | undefined>(undefined);
   // The environments are the landing page: which Docker host the panel is
   // about is the first thing an operator needs to see, and on a Portainer with
@@ -193,33 +219,20 @@ function Panel(): ReactElement {
   const [environmentWarning, setEnvironmentWarning] = useState<string | undefined>(undefined);
   const [loading, setLoading] = useState(true);
   const [control, setControl] = useState<ControlState | undefined>(undefined);
-  const [confirming, setConfirming] = useState<ConfirmRequest | undefined>(undefined);
-  // The container whose logs are open, if any.
-  const [viewing, setViewing] = useState<DockerContainer | undefined>(undefined);
-  const [shelling, setShelling] = useState<DockerContainer | undefined>(undefined);
-  // The stack open in the editor — an existing one, or a new one being created.
-  const [editing, setEditing] = useState<StackTarget | undefined>(undefined);
-  const [deleting, setDeleting] = useState<Stack | undefined>(undefined);
-  const [busyStack, setBusyStack] = useState<number | undefined>(undefined);
-  // The stack action waiting to be confirmed, if any.
-  const [confirmingStack, setConfirmingStack] = useState<
-    { stack: Stack; action: ConfirmableStackAction } | undefined
-  >(undefined);
+  const [dialog, setDialog] = useState<OpenDialog | undefined>(undefined);
   /**
-   * The stack whose auto-update is being edited, and how the last save went.
-   * Kept in the dialog rather than the page banner: the settings that produced
-   * a refusal are still on screen beside it.
+   * How the last thing the operator asked for turned out, and the dialog that is
+   * to say so. While that dialog is open the answer belongs beside what caused
+   * it; otherwise, or once it has been closed, it belongs on the page.
+   *
+   * Kept apart from `error`: the poll clears that one on its next success, and a
+   * refused action is exactly what the operator still needs to read.
    */
-  const [autoUpdating, setAutoUpdating] = useState<Stack | undefined>(undefined);
-  const [autoUpdateResult, setAutoUpdateResult] = useState<
-    { ok: true; message: string } | { ok: false; error: ApiError } | undefined
-  >(undefined);
-  // Kept apart from the poll's error for the same reason a container action is.
-  const [stackResult, setStackResult] = useState<
-    { ok: true; message: string } | { ok: false; error: ApiError } | undefined
-  >(undefined);
+  const [result, setResult] = useState<{ outcome: Outcome; from?: OpenDialog } | undefined>(
+    undefined,
+  );
   /**
-   * Every id a request is currently in flight for.
+   * Everything a request is currently in flight for.
    *
    * A set rather than one id: two actions can be in flight at once — start
    * one container, then another — and a single slot meant the first to
@@ -237,77 +250,30 @@ function Panel(): ReactElement {
       return next;
     });
   }, []);
+  const switching = busyIds.has(SWITCHING);
   // Docker's account of what the images cost, read only while the Images tab
-  // is open. The image that is about to be deleted, and whether a prune is
-  // being confirmed, live beside it.
+  // is open.
   const [usage, setUsage] = useState<DockerDiskUsage | undefined>(undefined);
-  const [deletingImage, setDeletingImage] = useState<DockerImage | undefined>(undefined);
-  const [pruning, setPruning] = useState(false);
-  /**
-   * The pull dialog, and the registries it offers.
-   *
-   * Read when the dialog opens rather than on the poll: registries change
-   * when an operator adds one, which is not something worth a request every
-   * ten seconds on a boat's link. A failure is carried rather than thrown —
-   * an anonymous pull still works without the list.
-   */
-  const [pulling, setPulling] = useState(false);
-  const [registries, setRegistries] = useState<RegistryOption[]>([]);
-  const [registriesError, setRegistriesError] = useState<string | undefined>(undefined);
-  const [pullResult, setPullResult] = useState<
-    { ok: true; message: string } | { ok: false; error: ApiError } | undefined
-  >(undefined);
-  // Kept apart from `error`: the poll clears that one on its next success, and
-  // a refused action is exactly what the operator still needs to read.
-  const [actionResult, setActionResult] = useState<
-    { ok: true; message: string } | { ok: false; error: ApiError } | undefined
-  >(undefined);
 
+  /**
+   * Counts the times the panel has moved to another Portainer or environment.
+   *
+   * Everything a request writes when it finishes describes where it was sent: a
+   * result, the dialog it closes, the busy mark it lifts. One that comes back to
+   * a different epoch describes somewhere the operator has left, and is dropped —
+   * otherwise it could clear state belonging to something started since,
+   * re-enabling a button whose request is still open.
+   */
+  const epoch = useRef(0);
   // Keeps a slow response from overwriting the results of a later request when
   // the operator switches tab or instance while one is still in flight.
   const requestSeq = useRef(0);
   // The same guard for /df, which needs its own: a prune reads it while the
   // read the tab started may still be open, and that one predates the prune.
   const usageSeq = useRef(0);
-  // And its own again for /registries, which the instance guard cannot cover:
-  // an environment switch leaves the panel on the same Portainer, so a read
-  // started before the switch passes that guard while answering for the
-  // environment the operator has just left.
-  const registrySeq = useRef(0);
-  // And one for the auto-update dialog, which the instance guard cannot cover
-  // either: the dialog can be closed while its save is in flight and another
-  // stack's opened, and both are the same Portainer — so the first save's
-  // outcome would be written into a dialog describing a different stack.
-  const autoUpdateSeq = useRef(0);
   // A stalled request would otherwise stay open while every poll starts
   // another, so each new request cancels the one before it.
   const inFlight = useRef<AbortController | undefined>(undefined);
-  // Which instance is selected right now, readable from inside an async action
-  // that started before the operator switched.
-  const selected = useRef<string | undefined>(instance);
-  // Written from an effect rather than during render: React may discard a
-  // render it never commits, and a ref written from one of those would carry a
-  // value the component never actually rendered with. This ref is the guard
-  // that stops a finished action repainting the wrong instance's table, so it
-  // has to hold what was committed, not what was merely attempted.
-  useEffect(() => {
-    selected.current = instance;
-  });
-
-  /**
-   * Whether the panel is still on the Portainer a request was sent to.
-   *
-   * Everything a completion writes describes the instance the request went
-   * to: a result banner, the dialog it closes, the busy mark it lifts. Written
-   * after the operator has switched, it describes a Portainer they are no
-   * longer looking at — and worse, it can clear state belonging to something
-   * they have since started on the new one, re-enabling a button whose
-   * request is still open.
-   */
-  const stillOn = useCallback((startedOn: string | undefined): boolean => {
-    return selected.current === startedOn;
-  }, []);
-
   const activeTab = useMemo(
     () => TABS.find((candidate) => candidate.id === tab) ?? TABS[0]!,
     [tab],
@@ -336,12 +302,6 @@ function Panel(): ReactElement {
 
   /** The environment in use, once there is one and its row has been read. */
   const chosen = environments.find((entry) => entry.id === environment);
-
-  /** Where the selected Portainer answers, for the webhook URL to be shown. */
-  const instanceBaseUrl = useMemo(
-    () => instances.find((entry) => entry.name === instance)?.baseUrl,
-    [instance, instances],
-  );
 
   const visibleTabs = useMemo(
     () => TABS.filter((candidate) => !candidate.swarmOnly || capabilities?.swarm),
@@ -404,7 +364,6 @@ function Panel(): ReactElement {
     // Cancelled as well as guarded: a read left open against the instance the
     // operator has left is one more request the browser is waiting on.
     const controller = new AbortController();
-    setEnvironment(undefined);
     loadEnvironments(controller.signal, () => !cancelled)
       .then(() => {
         if (!cancelled) setSetupError(undefined);
@@ -445,6 +404,25 @@ function Panel(): ReactElement {
   }, [instance, instances.length, environment, needsEnvironment]);
 
   /**
+   * Leaves the Portainer or environment on screen.
+   *
+   * A container id, a stack id and an image id belong to where they came from, so
+   * whatever is open over one closes, every request still out is retired, and the
+   * rows go: read against the next one they would be actively misleading.
+   */
+  const leave = useCallback((): void => {
+    epoch.current += 1;
+    setDialog(undefined);
+    setResult(undefined);
+    setBusyIds(new Set());
+    setUsage(undefined);
+    setPayload({});
+    setError(undefined);
+    setEnvironmentWarning(undefined);
+    setLoading(true);
+  }, []);
+
+  /**
    * What the server currently allows, re-read on every tick.
    *
    * Read once per instance, an open panel never learned that control had
@@ -453,19 +431,24 @@ function Panel(): ReactElement {
    * configuration, with no Portainer call behind it.
    */
   const loadControl = useCallback(async (): Promise<void> => {
-    const startedOn = instance;
-    try {
-      const answer = normalizeControl(await apiGet<unknown>('/control', instance));
-      // What one Portainer allows says nothing about the next: an answer that
-      // lands after a switch would gate the new instance's buttons by the old
-      // instance's rules until the next tick corrected it.
-      if (stillOn(startedOn)) setControl(answer);
-    } catch {
-      // Without an answer the panel offers nothing rather than guessing: the
-      // buttons stay disabled and say they are waiting on the plugin.
-      if (stillOn(startedOn)) setControl(undefined);
-    }
-  }, [instance, stillOn]);
+    const began = epoch.current;
+    // Without an answer the panel offers nothing rather than guessing: the
+    // buttons stay disabled and say they are waiting on the plugin.
+    const answer = await apiGet<unknown>('/control', instance).then(
+      normalizeControl,
+      () => undefined,
+    );
+    if (began !== epoch.current) return;
+    setControl(answer);
+    // Someone else has switched it. What is on screen, and whatever is open over
+    // it, belongs to an environment the plugin no longer works against.
+    const theirs = answer?.environment;
+    if (theirs === undefined || typeof environment !== 'number' || theirs === environment) return;
+    leave();
+    const moved = epoch.current;
+    setEnvironment(theirs);
+    await loadEnvironments(undefined, () => moved === epoch.current).catch(() => undefined);
+  }, [environment, instance, leave, loadEnvironments]);
 
   const load = useCallback(async (): Promise<boolean> => {
     // The tab as it is now, not as it was when this callback was created.
@@ -495,8 +478,10 @@ function Panel(): ReactElement {
       return false;
     } finally {
       if (seq === requestSeq.current) {
-        setLoading(false);
         inFlight.current = undefined;
+        // One that was called off has answered nothing: what is on screen is
+        // still what it was asked to replace.
+        if (!controller.signal.aborted) setLoading(false);
       }
     }
   }, [instance]);
@@ -561,8 +546,9 @@ function Panel(): ReactElement {
     // environment" has not arrived, so a table drawn now would show "No
     // containers" — which reads as a Docker host with nothing on it rather
     // than as a slow link, and there is no way for the operator to tell those
-    // two apart afterwards.
-    if (environment === undefined) return;
+    // two apart afterwards. Nor while a switch is in flight, which ends in a
+    // read of its own.
+    if (environment === undefined || switching) return;
     if (needsEnvironment && tab !== LANDING_TAB) {
       // This one really has finished: the panel has its answer, and the answer
       // is that the operator has to choose before anything can be read.
@@ -640,385 +626,128 @@ function Panel(): ReactElement {
       // Unmounting or switching away must not leave a request open.
       inFlight.current?.abort();
     };
-  }, [load, loadControl, instances.length, environment, needsEnvironment, tab]);
+  }, [load, loadControl, instances.length, environment, needsEnvironment, switching, tab]);
 
-  const runAction = useCallback(
-    async (
-      container: DockerContainer,
-      action: ContainerAction,
-      options: RemoveOptions,
-    ): Promise<void> => {
-      startBusy(container.Id);
-      setActionResult(undefined);
-      const startedOn = instance;
-      const { method, path } = actionRequest(container.Id, action, options);
+  /**
+   * Opens a dialog over a clean slate: what the last one left to say has been
+   * read, or is about something else.
+   */
+  const open = useCallback((next: OpenDialog): void => {
+    setResult(undefined);
+    setDialog(next);
+  }, []);
+
+  /** Closes the dialog, taking with it only what it was itself showing. */
+  const close = useCallback((): void => {
+    setResult((held) => (held?.from && held.from === dialog ? undefined : held));
+    setDialog(undefined);
+  }, [dialog]);
+
+  /**
+   * Sends one change and accounts for it: busy while it runs, its outcome said
+   * where the operator is looking, and the table read again afterwards.
+   *
+   * Every change the panel makes goes through here, so that what happens when an
+   * answer comes back late — to a dialog since closed, or to another Portainer —
+   * is decided once.
+   */
+  const run = useCallback(
+    async ({ key, send, done, from, stays, usage: counts }: Operation): Promise<void> => {
+      const began = epoch.current;
+      startBusy(key);
+      setResult(undefined);
+      let outcome: Outcome;
       try {
-        await apiSend(method, path, startedOn);
-        // Nothing is written for a Portainer the operator has left: the views
-        // this would touch were closed by the switch, and `load` is bound to
-        // the old instance — running it now would abort the new instance's
-        // request and paint its table with the old one's containers.
-        if (!stillOn(startedOn)) return;
-        // Only this container's dialog. Cleared unconditionally, a slow stop
-        // on one container closed the confirmation the operator had just
-        // opened for another, and nothing stopped that one.
-        setConfirming((open) => (open?.container.Id === container.Id ? undefined : open));
-        setActionResult({
+        const body = await send();
+        // The facade says here what a success did not do: a prune this Portainer
+        // ignores, a schedule it keeps elsewhere.
+        const warning = (body as { warning?: unknown } | undefined)?.warning;
+        const message = done(body);
+        outcome = {
           ok: true,
-          message: `${actionLabel(action)} ${containerName(container.Names)}: done`,
-        });
-        // Straight to a fresh read: the table is the confirmation that it
-        // worked, and the 10s poll is too slow to feel like one.
-        await load();
+          message: typeof warning === 'string' ? `${message}. ${warning}` : message,
+        };
       } catch (cause) {
-        if (!stillOn(startedOn)) return;
-        setConfirming((open) => (open?.container.Id === container.Id ? undefined : open));
-        const failure = asApiError(cause);
-        setActionResult({ ok: false, error: failure });
-        // A refusal means the rules changed under the panel — control turned
-        // off, or the allowlist narrowed — so what it may offer is re-read
-        // rather than left showing buttons that no longer work.
-        if (failure.status === 403) void loadControl();
-      } finally {
-        // The switch cleared the whole set; lifting one id now would only
-        // reach an operation the operator has since started.
-        if (stillOn(startedOn)) endBusy(container.Id);
+        outcome = { ok: false, error: asApiError(cause) };
       }
+      if (began !== epoch.current) return;
+
+      const kept = stays === 'always' || (stays === 'on failure' && !outcome.ok);
+      // Only the dialog that asked: another may have been opened since, for
+      // something nobody has confirmed yet.
+      if (!kept) setDialog((current) => (current === from ? undefined : current));
+      setResult({ outcome, ...(kept && from ? { from } : {}) });
+      if (outcome.ok) {
+        // Straight to a fresh read: the table is the confirmation that it
+        // worked, and the 10s poll is too slow to feel like one. Then what the
+        // images cost, which read first would report the state before.
+        await load();
+        if (counts) await loadUsage();
+      } else if (outcome.error.status === 403) {
+        // A refusal means the rules changed under the panel, so what it may
+        // offer is read again rather than left showing buttons that do nothing.
+        void loadControl();
+      }
+      if (began === epoch.current) endBusy(key);
     },
-    [endBusy, instance, load, loadControl, startBusy, stillOn],
+    [endBusy, load, loadControl, loadUsage, startBusy],
+  );
+
+  const runContainer = useCallback(
+    ({ container, action }: ConfirmRequest, options: RemoveOptions, from?: OpenDialog): void => {
+      const { method, path } = actionRequest(container.Id, action, options);
+      void run({
+        key: container.Id,
+        send: () => apiSend(method, path, instance),
+        done: () => `${actionLabel(action)} ${containerName(container.Names)}: done`,
+        from,
+      });
+    },
+    [instance, run],
   );
 
   const requestAction = useCallback(
     (container: DockerContainer, action: ContainerAction): void => {
-      setActionResult(undefined);
-      if (needsConfirmation(action)) {
-        setConfirming({ container, action });
-        return;
-      }
-      void runAction(container, action, { force: false, removeVolumes: false });
+      const request = { container, action };
+      if (needsConfirmation(action)) open({ kind: 'container', request });
+      else runContainer(request, { force: false, removeVolumes: false });
     },
-    [runAction],
-  );
-
-  /**
-   * Runs an image mutation, then re-reads the list and the disk usage.
-   *
-   * Guarded on the instance for the reason a container action is: an answer
-   * that arrives after the operator has switched Portainer belongs to the one
-   * they left, and running `load` for it would abort the new instance's
-   * request and paint its table with the old one's rows.
-   *
-   * Such an answer reports `ok: false`, which is what the callers need: the
-   * dialog each of them would close on success was closed by the switch, and
-   * closing it now would close whatever has been opened since.
-   */
-  const runImage = useCallback(
-    async (busyKey: string, run: () => Promise<unknown>, done: (body: unknown) => string) => {
-      startBusy(busyKey);
-      setActionResult(undefined);
-      const startedOn = instance;
-      try {
-        const body = await run();
-        if (!stillOn(startedOn)) return { ok: false };
-        setActionResult({ ok: true, message: done(body) });
-        await load();
-        // After the list, not with it: the summary is the answer to what the
-        // prune just did, and reading it first would report the state before.
-        await loadUsage();
-        return { ok: true };
-      } catch (cause) {
-        if (!stillOn(startedOn)) return { ok: false };
-        const failure = asApiError(cause);
-        setActionResult({ ok: false, error: failure });
-        if (failure.status === 403) void loadControl();
-        return { ok: false };
-      } finally {
-        if (stillOn(startedOn)) endBusy(busyKey);
-      }
-    },
-    [endBusy, instance, load, loadControl, loadUsage, startBusy, stillOn],
-  );
-
-  const removeImage = useCallback(
-    (image: DockerImage): void => {
-      const label = image.RepoTags?.[0] ?? shortId(image.Id);
-      // By id rather than by tag: an id names exactly the layers on the row
-      // that was pressed, where a tag is a pointer that another tag may share.
-      // Docker refuses an id carrying several tags, which the dialog says.
-      const { method, path } = imageRequest('remove', image.Id);
-      void runImage(
-        image.Id,
-        () => apiSend(method, path, instance),
-        () => `${label}: deleted`,
-      ).then((outcome) => {
-        if (outcome.ok) setDeletingImage(undefined);
-      });
-    },
-    [instance, runImage],
-  );
-
-  /**
-   * Opens the pull dialog and reads the registries it offers.
-   *
-   * The list is not required: an anonymous pull is the common case and works
-   * without it, so a failure to read it is shown inside the dialog rather
-   * than stopping it from opening.
-   */
-  const startPull = useCallback((): void => {
-    setPullResult(undefined);
-    setRegistriesError(undefined);
-    // Cleared before the read rather than left standing: the list the dialog
-    // was last opened with belongs to whichever environment offered it, and
-    // showing it here would offer ids that name something else — or nothing.
-    setRegistries([]);
-    setPulling(true);
-    const startedOn = instance;
-    const seq = (registrySeq.current += 1);
-    void apiGet<{ registries?: unknown }>('/registries', instance)
-      .then((body) => {
-        if (!stillOn(startedOn) || seq !== registrySeq.current) return;
-        setRegistries(registryOptions(body.registries));
-      })
-      .catch((cause: unknown) => {
-        if (!stillOn(startedOn) || seq !== registrySeq.current) return;
-        setRegistries([]);
-        setRegistriesError(asApiError(cause).message);
-      });
-  }, [instance, stillOn]);
-
-  /**
-   * Fetches an image, optionally through one of Portainer's registries.
-   *
-   * The dialog stays open on either outcome: a success names what Docker
-   * reported and the operator may want another, and a failure — a tag that
-   * does not exist, a registry that refused — is worth reading beside the box
-   * that produced it.
-   */
-  const pullImage = useCallback(
-    (request: { reference: string; registryId?: number }): void => {
-      const startedOn = instance;
-      startBusy(PULL_BUSY_KEY);
-      setPullResult(undefined);
-      void (async () => {
-        try {
-          const body = await apiSend<{ status?: unknown }>(
-            'POST',
-            '/images/pull',
-            startedOn,
-            undefined,
-            request,
-          );
-          if (!stillOn(startedOn)) return;
-          const status = typeof body?.status === 'string' ? body.status : '';
-          setPullResult({
-            ok: true,
-            message: status ? `${request.reference}: ${status}` : `${request.reference}: fetched`,
-          });
-          await load();
-          await loadUsage();
-        } catch (cause) {
-          if (!stillOn(startedOn)) return;
-          const failure = asApiError(cause);
-          setPullResult({ ok: false, error: failure });
-          if (failure.status === 403) void loadControl();
-        } finally {
-          if (stillOn(startedOn)) endBusy(PULL_BUSY_KEY);
-        }
-      })();
-    },
-    [endBusy, instance, load, loadControl, loadUsage, startBusy, stillOn],
-  );
-
-  const pruneImages = useCallback(
-    (options: { all: boolean }): void => {
-      const { method, path } = imageRequest('prune', options);
-      void runImage(
-        PRUNE_BUSY_KEY,
-        () => apiSend(method, path, instance),
-        (body) => {
-          const result = (body ?? {}) as { deleted?: number; reclaimed?: number };
-          const deleted = typeof result.deleted === 'number' ? result.deleted : 0;
-          // Docker's own figure for what it freed, not the panel's estimate of
-          // what it might: those two disagreeing is worth seeing.
-          const freed = typeof result.reclaimed === 'number' ? formatBytes(result.reclaimed) : '—';
-          return deleted === 0
-            ? 'Nothing to reclaim: no unused images were found'
-            : `${deleted} image${deleted === 1 ? '' : 's'} removed, ${freed} freed`;
-        },
-      ).then((outcome) => {
-        if (outcome.ok) setPruning(false);
-      });
-    },
-    [instance, runImage],
+    [open, runContainer],
   );
 
   const runStack = useCallback(
-    async (stack: Stack, run: () => Promise<unknown>, done: string): Promise<{ ok: boolean }> => {
-      setBusyStack(stack.Id);
-      setStackResult(undefined);
-      const startedOn = instance;
-      try {
-        const body = (await run()) as { warning?: unknown } | undefined;
-        if (!stillOn(startedOn)) return { ok: false };
-        // Portainer clears a stack's auto-update on every update, and ignores
-        // prune on a compose stack before 2.42. The facade says so in the
-        // answer; dropping it left the operator to discover it when the
-        // webhook stopped firing.
-        const warning = typeof body?.warning === 'string' ? body.warning : undefined;
-        setStackResult({
-          ok: true,
-          message: `${stack.Name}: ${done}${warning ? `. ${warning}` : ''}`,
-        });
-        // Straight to a fresh read, as a container action does — the table is
-        // the confirmation, and the 10s poll is too slow to feel like one.
-        await load();
-        return { ok: true };
-      } catch (cause) {
-        if (!stillOn(startedOn)) return { ok: false };
-        setStackResult({ ok: false, error: asApiError(cause) });
-        return { ok: false };
-      } finally {
-        // One id, not a set: clearing it for a stack on the Portainer the
-        // operator has left would re-enable the buttons of whatever they have
-        // started on this one.
-        if (stillOn(startedOn)) setBusyStack(undefined);
-      }
-    },
-    [instance, load, stillOn],
-  );
-
-  /** Sends one of the simple stack verbs, once there is nothing left to ask. */
-  const sendStackAction = useCallback(
-    (stack: Stack, action: 'start' | ConfirmableStackAction): void => {
+    (stack: Stack, action: 'start' | ConfirmableStackAction, from?: OpenDialog): void => {
       // Spelled out rather than derived: "start" + "ped" is not a word.
-      const done = action === 'redeploy' ? 'redeployed' : action === 'stop' ? 'stopped' : 'started';
-      void runStack(
-        stack,
-        () => apiSend('POST', `/stacks/${stack.Id}/${action}`, instance),
-        done,
-      ).then((outcome) => {
-        if (outcome.ok) setConfirmingStack(undefined);
+      const done = { start: 'started', stop: 'stopped', redeploy: 'redeployed', delete: 'deleted' };
+      void run({
+        key: stackKey(stack.Id),
+        send: () =>
+          action === 'delete'
+            ? apiSend('DELETE', `/stacks/${stack.Id}`, instance)
+            : apiSend('POST', `/stacks/${stack.Id}/${action}`, instance),
+        done: () => `${stack.Name}: ${done[action]}`,
+        from,
       });
     },
-    [instance, runStack],
+    [instance, run],
   );
 
   const requestStackAction = useCallback(
     (stack: Stack, action: StackAction): void => {
-      setStackResult(undefined);
-      if (action === 'edit') {
-        setEditing({ kind: 'existing', stack });
-        return;
+      switch (action) {
+        case 'edit':
+          return open({ kind: 'editor', target: { kind: 'existing', stack } });
+        case 'autoupdate':
+          return open({ kind: 'autoupdate', stack });
+        // The exception, as it is for a container: its worst case is that
+        // nothing happens.
+        case 'start':
+          return runStack(stack, action);
+        default:
+          return open({ kind: 'stack', stack, action });
       }
-      if (action === 'delete') {
-        setDeleting(stack);
-        return;
-      }
-      // Stopping a stack stops every container in it, and redeploying pulls
-      // and recreates them — both more disruptive than stopping one container,
-      // which the panel already refuses to do without asking. Start is the
-      // exception, as it is for a container: its worst case is that nothing
-      // happens.
-      if (action === 'stop' || action === 'redeploy') {
-        setConfirmingStack({ stack, action });
-        return;
-      }
-      if (action === 'autoupdate') {
-        autoUpdateSeq.current += 1;
-        setAutoUpdateResult(undefined);
-        setAutoUpdating(stack);
-        return;
-      }
-      sendStackAction(stack, action);
     },
-    [sendStackAction],
-  );
-
-  const deployStack = useCallback(
-    async (deployment: StackDeployment): Promise<void> => {
-      const target = editing;
-      if (!target) return;
-      const body = {
-        env: deployment.env,
-        prune: deployment.prune,
-        pullImage: deployment.pullImage,
-        ...(deployment.content !== undefined ? { content: deployment.content } : {}),
-        ...(deployment.repositoryUrl !== undefined
-          ? {
-              name: deployment.name,
-              repositoryUrl: deployment.repositoryUrl,
-              ...(deployment.reference ? { reference: deployment.reference } : {}),
-              ...(deployment.composeFile ? { composeFile: deployment.composeFile } : {}),
-              ...(deployment.username ? { username: deployment.username } : {}),
-              ...(deployment.password ? { password: deployment.password } : {}),
-            }
-          : {}),
-        ...(target.kind === 'new' ? { name: deployment.name } : {}),
-      };
-
-      const stack =
-        target.kind === 'existing' ? target.stack : ({ Id: -1, Name: deployment.name } as Stack);
-
-      const outcome = await runStack(
-        stack,
-        () =>
-          target.kind === 'existing'
-            ? apiSend('PUT', `/stacks/${target.stack.Id}`, instance, undefined, body)
-            : apiSend('POST', '/stacks', instance, undefined, body),
-        target.kind === 'existing' ? 'deployed' : 'created',
-      );
-      // The editor stays open on failure, holding the file the operator wrote:
-      // closing it would throw away work an error message asked them to redo.
-      if (outcome.ok) setEditing(undefined);
-    },
-    [editing, instance, runStack],
-  );
-
-  /**
-   * Saves a stack's auto-update, and re-reads the stacks so the row shows it.
-   *
-   * The dialog stays open on either outcome. A success is worth reading — it
-   * is where a newly created webhook URL first appears — and a failure leaves
-   * the settings that caused it on screen to be corrected.
-   */
-  const saveAutoUpdate = useCallback(
-    (settings: { interval?: string; webhook?: boolean; pullImage?: boolean; force?: boolean }) => {
-      const target = autoUpdating;
-      if (!target) return;
-      const startedOn = instance;
-      const seq = autoUpdateSeq.current;
-      startBusy(AUTO_UPDATE_BUSY_KEY);
-      setAutoUpdateResult(undefined);
-      // The dialog this save belongs to, not merely the Portainer: a result
-      // naming one stack must never appear under another. The busy mark is
-      // cleared regardless, since leaving it set would lock the button for
-      // good.
-      const mine = (): boolean => stillOn(startedOn) && seq === autoUpdateSeq.current;
-      void (async () => {
-        try {
-          await apiSend('PUT', `/stacks/${target.Id}/autoupdate`, startedOn, undefined, settings);
-          if (!mine()) return;
-          const on = settings.interval !== undefined || settings.webhook === true;
-          setAutoUpdateResult({
-            ok: true,
-            message: on
-              ? `${target.Name}: auto-update saved`
-              : `${target.Name}: auto-update turned off`,
-          });
-          // The dialog reads the stack it was given, so the fresh record is
-          // what puts a just-created webhook URL on screen.
-          await load();
-        } catch (cause) {
-          if (!mine()) return;
-          const failure = asApiError(cause);
-          setAutoUpdateResult({ ok: false, error: failure });
-          if (failure.status === 403) void loadControl();
-        } finally {
-          if (stillOn(startedOn)) endBusy(AUTO_UPDATE_BUSY_KEY);
-        }
-      })();
-    },
-    [autoUpdating, endBusy, instance, load, loadControl, startBusy, stillOn],
+    [open, runStack],
   );
 
   // A tab that disappears (swarm turned off) must not leave a blank panel.
@@ -1026,66 +755,21 @@ function Panel(): ReactElement {
     if (!visibleTabs.some((candidate) => candidate.id === tab)) setTab(LANDING_TAB);
   }, [visibleTabs, tab]);
 
-  /**
-   * Closes everything that is looking at one Portainer's ids.
-   *
-   * A container id, and a stack id, belong to the instance they came from: the
-   * next one knows nothing about them.
-   */
-  const closeInstanceViews = useCallback(() => {
-    setViewing(undefined);
-    setShelling(undefined);
-    setEditing(undefined);
-    setDeleting(undefined);
-    setConfirmingStack(undefined);
-    setStackResult(undefined);
-    // A stack id, and a webhook URL that names this Portainer: neither means
-    // anything on the next one.
-    setAutoUpdating(undefined);
-    setAutoUpdateResult(undefined);
-    autoUpdateSeq.current += 1;
-    // An image id belongs to its Docker host as much as a container id does,
-    // and the prune dialog quotes a figure that is about to stop being true.
-    setDeletingImage(undefined);
-    setPruning(false);
-    // The registries belong to the environment that offered them, and an id
-    // from one Portainer names something else on the next.
-    setPulling(false);
-    setRegistries([]);
-    setRegistriesError(undefined);
-    setPullResult(undefined);
-    // Clearing the list is not enough on an environment switch: the panel is
-    // still on the same Portainer, so a /registries read already in flight
-    // would pass its instance guard and put the old environment's list back.
-    registrySeq.current += 1;
-    setUsage(undefined);
-    // These hold a container id too, and a result about a Portainer the
-    // operator has left says nothing about the one they are looking at.
-    setConfirming(undefined);
-    setActionResult(undefined);
-    setEnvironmentWarning(undefined);
-    // A busy mark names a container or a stack on the instance being left, and
-    // the request that set it will not clear it once it is no longer current.
-    setBusyIds(new Set());
-    setBusyStack(undefined);
-  }, []);
-
-  /**
-   * Switches Portainer, closing those views first.
-   *
-   * The order is the point. These dialogs are children of this component, and
-   * React runs a child's effects before its parent's, so setting the instance
-   * and leaving the closing to the effect below lets a dialog re-run its own
-   * effect against the new instance on the way out — asking the newly selected
-   * Portainer for a shell in, or the logs of, a container that belongs to the
-   * old one. Closing them first means there is no dialog left to ask.
-   */
+  /** Switches Portainer. Nothing read from the last one says anything about the next. */
   const selectInstance = useCallback(
     (name: string) => {
-      closeInstanceViews();
+      leave();
+      // All of it in the same update as the instance itself: a render that paired
+      // the new name with the old rows, or the old environments, would offer
+      // buttons that send one Portainer's ids to another.
+      setEnvironment(undefined);
+      setEnvironments([]);
+      setSetupError(undefined);
+      setControl(undefined);
+      setCapabilities(undefined);
       setInstance(name);
     },
-    [closeInstanceViews],
+    [leave],
   );
 
   /**
@@ -1096,66 +780,38 @@ function Panel(): ReactElement {
    */
   const selectEnvironment = useCallback(
     async (id: number): Promise<void> => {
-      closeInstanceViews();
-      setSwitching(true);
-      // Dropped rather than left on screen: they describe the environment
-      // being switched away from, and reading them against the new one would
-      // be actively misleading.
-      setPayload({});
-      setError(undefined);
+      leave();
+      const began = epoch.current;
+      const wanted = (): boolean => began === epoch.current;
+      startBusy(SWITCHING);
       setSetupError(undefined);
-      setActionResult(undefined);
-      setStackResult(undefined);
-      const startedOn = instance;
       try {
-        const answer = await apiSend<{ selected: number; persisted?: boolean; warning?: string }>(
+        const answer = await apiSend<{ warning?: string }>(
           'PUT',
           '/environment',
           instance,
           undefined,
           { id },
         );
-        // Guarded the same way an action's refresh is: if the operator has
-        // switched Portainer while the PUT was in flight, this answer belongs
-        // to the one they left — and an environment id from one Portainer
-        // names nothing on the next.
-        if (!stillOn(startedOn)) return;
+        if (!wanted()) return;
         setEnvironment(id);
-        await loadEnvironments(undefined, () => stillOn(startedOn));
+        await loadEnvironments(undefined, wanted);
         // After the re-read, which carries no warning of its own and would
         // otherwise clear this one. Live either way; only its survival across
         // a restart is at stake, and an operator who is not told assumes it
         // was saved.
-        if (typeof answer?.warning === 'string') setEnvironmentWarning(answer.warning);
+        if (wanted() && typeof answer?.warning === 'string') setEnvironmentWarning(answer.warning);
       } catch (cause) {
         // Into the setup sink, never into `error`: the next poll succeeds
         // against the environment that was never left, and would clear a
         // refusal the operator has to see.
-        if (stillOn(startedOn)) setSetupError(asApiError(cause));
+        if (wanted()) setSetupError(asApiError(cause));
       } finally {
-        // Not for a switch the operator has moved on from: this flag locks the
-        // picker, and clearing it would unlock it under a switch still running.
-        if (stillOn(startedOn)) setSwitching(false);
+        if (wanted()) endBusy(SWITCHING);
       }
     },
-    [closeInstanceViews, instance, loadEnvironments, stillOn],
+    [endBusy, instance, leave, loadEnvironments, startBusy],
   );
-
-  // The backstop, for an instance that changes any other way — the first one
-  // being chosen once /instances answers, say.
-  useEffect(() => {
-    closeInstanceViews();
-    // What the last Portainer allowed says nothing about the next one. Left in
-    // place, Remove and Delete stay enabled and the swarm tabs stay visible
-    // until the new reads land, and a press inside that window ends in a 403
-    // instead of on a button that explains itself. Cleared here rather than in
-    // closeInstanceViews, which also runs on an environment switch — where
-    // neither read re-runs, and clearing them would disable the panel for good.
-    setControl(undefined);
-    setCapabilities(undefined);
-    // Deliberately only on a change of instance: this closes dialogs, and
-    // re-running it for any other reason would close one the operator opened.
-  }, [instance]);
 
   /**
    * The arrow keys, Home and End across the tab strip.
@@ -1188,6 +844,184 @@ function Panel(): ReactElement {
     },
     [tab, visibleTabs],
   );
+
+  /** The outcome the open dialog is to show; on the page otherwise. */
+  const said = dialog && result?.from === dialog ? result.outcome : undefined;
+
+  const drawDialog = (): ReactElement | null => {
+    switch (dialog?.kind) {
+      // Keyed by container, both of these: opening a different one starts over
+      // rather than reusing this one's buffer, stream or socket.
+      case 'logs':
+        return (
+          <LogViewer
+            key={dialog.container.Id}
+            container={dialog.container}
+            instance={instance}
+            onClose={close}
+          />
+        );
+      case 'console':
+        return (
+          <ConsoleDialog
+            key={dialog.container.Id}
+            container={dialog.container}
+            instance={instance}
+            onClose={close}
+          />
+        );
+      case 'container':
+        return (
+          <ConfirmDialog
+            request={dialog.request}
+            busy={busyIds.has(dialog.request.container.Id)}
+            onCancel={close}
+            onConfirm={(options) => runContainer(dialog.request, options, dialog)}
+          />
+        );
+      case 'stack':
+        return (
+          <StackConfirmDialog
+            stack={dialog.stack}
+            action={dialog.action}
+            busy={busyIds.has(stackKey(dialog.stack.Id))}
+            onCancel={close}
+            onConfirm={() => runStack(dialog.stack, dialog.action, dialog)}
+          />
+        );
+      case 'editor': {
+        const { target } = dialog;
+        const existing = target.kind === 'existing' ? target.stack : undefined;
+        const key = stackKey(existing?.Id ?? 'new');
+        return (
+          <StackEditor
+            key={key}
+            target={target}
+            instance={instance}
+            canDeploy={control?.allowPutControl === true}
+            canPrune={control?.allowDestructive === true}
+            busy={busyIds.has(key)}
+            outcome={said}
+            onDeploy={({ name, ...deployment }) =>
+              void run({
+                key,
+                send: () =>
+                  existing
+                    ? apiSend('PUT', `/stacks/${existing.Id}`, instance, undefined, deployment)
+                    : apiSend('POST', '/stacks', instance, undefined, { name, ...deployment }),
+                done: () => `${existing?.Name ?? name}: ${existing ? 'deployed' : 'created'}`,
+                from: dialog,
+                // It holds the file the operator wrote: closing it would throw
+                // away work an error message asked them to redo.
+                stays: 'on failure',
+              })
+            }
+            onClose={close}
+          />
+        );
+      }
+      case 'autoupdate': {
+        const { stack } = dialog;
+        const key = stackKey(stack.Id);
+        return (
+          <StackAutoUpdateDialog
+            // The row from the latest read, so a webhook this dialog just
+            // created is the one it shows rather than the absence it opened on.
+            stack={normalizeStacks(payload).find((row) => row.Id === stack.Id) ?? stack}
+            baseUrl={instances.find((entry) => entry.name === instance)?.baseUrl}
+            busy={busyIds.has(key)}
+            outcome={said}
+            onCancel={close}
+            onConfirm={(settings) =>
+              void run({
+                key,
+                send: () =>
+                  apiSend('PUT', `/stacks/${stack.Id}/autoupdate`, instance, undefined, settings),
+                done: () =>
+                  settings.interval !== undefined || settings.webhook === true
+                    ? `${stack.Name}: auto-update saved`
+                    : `${stack.Name}: auto-update turned off`,
+                from: dialog,
+                // A success is worth reading here too: it is where a newly
+                // created webhook URL first appears.
+                stays: 'always',
+              })
+            }
+          />
+        );
+      }
+      case 'image': {
+        const { image } = dialog;
+        return (
+          <ImageDeleteDialog
+            image={image}
+            users={imageUsers(usage, image.Id)}
+            busy={busyIds.has(image.Id)}
+            onCancel={close}
+            onConfirm={() => {
+              // By id rather than by tag: an id names exactly the layers on the
+              // row that was pressed, where a tag is a pointer that another tag
+              // may share. Docker refuses an id carrying several, which the
+              // dialog says.
+              const { method, path } = imageRequest('remove', image.Id);
+              void run({
+                key: image.Id,
+                send: () => apiSend(method, path, instance),
+                done: () => `${image.RepoTags?.[0] ?? shortId(image.Id)}: deleted`,
+                from: dialog,
+                usage: true,
+              });
+            }}
+          />
+        );
+      }
+      case 'pull':
+        return (
+          <ImagePullDialog
+            instance={instance}
+            busy={busyIds.has(PULL)}
+            outcome={said}
+            onCancel={close}
+            onConfirm={(request) =>
+              void run({
+                key: PULL,
+                send: () => apiSend('POST', '/images/pull', instance, undefined, request),
+                done: (body) => {
+                  const { status } = (body ?? {}) as { status?: unknown };
+                  return `${request.reference}: ${typeof status === 'string' && status ? status : 'fetched'}`;
+                },
+                from: dialog,
+                // A success names what Docker reported and the operator may want
+                // another; a failure is worth reading beside the box that
+                // produced it.
+                stays: 'always',
+                usage: true,
+              })
+            }
+          />
+        );
+      case 'prune':
+        return (
+          <ImagePruneDialog
+            reclaimable={reclaimableImageBytes(usage)}
+            busy={busyIds.has(PRUNE)}
+            onCancel={close}
+            onConfirm={(options) => {
+              const { method, path } = imageRequest('prune', options);
+              void run({
+                key: PRUNE,
+                send: () => apiSend(method, path, instance),
+                done: pruned,
+                from: dialog,
+                usage: true,
+              });
+            }}
+          />
+        );
+      default:
+        return null;
+    }
+  };
 
   return (
     <div className="p-3">
@@ -1261,89 +1095,32 @@ function Panel(): ReactElement {
         // Not when the dismissible banner below already says the same thing:
         // a failing environment read reports itself twice, once through the
         // read the picker makes and once through the poll behind it.
-        <div className="alert alert-danger" role="alert">
-          <div>{error.message}</div>
-          {error.hint ? <div className="small mt-1">{error.hint}</div> : null}
-          <Detail detail={error.detail} />
-        </div>
+        <Banner kind="danger">
+          <Failure error={error} />
+        </Banner>
       ) : null}
 
       {environmentWarning ? (
-        <div
-          className="alert alert-warning d-flex justify-content-between align-items-start"
-          role="alert"
-        >
-          <div>{environmentWarning}</div>
-          <button
-            type="button"
-            className="btn-close"
-            aria-label="Dismiss"
-            onClick={() => setEnvironmentWarning(undefined)}
-          />
-        </div>
+        <Banner kind="warning" onDismiss={() => setEnvironmentWarning(undefined)}>
+          {environmentWarning}
+        </Banner>
       ) : null}
 
       {/* Dismissed by hand rather than by the next poll: this one outlives a
           successful read, because a successful read is not an answer to it. */}
       {setupError ? (
-        <div
-          className="alert alert-danger d-flex justify-content-between align-items-start"
-          role="alert"
-        >
-          <div>
-            <div>{setupError.message}</div>
-            {setupError.hint ? <div className="small mt-1">{setupError.hint}</div> : null}
-            <Detail detail={setupError.detail} />
-          </div>
-          <button
-            type="button"
-            className="btn-close"
-            aria-label="Dismiss"
-            onClick={() => setSetupError(undefined)}
-          />
-        </div>
+        <Banner kind="danger" onDismiss={() => setSetupError(undefined)}>
+          <Failure error={setupError} />
+        </Banner>
       ) : null}
 
-      {actionResult ? (
-        <div
-          className={`alert ${actionResult.ok ? 'alert-success' : 'alert-danger'} d-flex justify-content-between align-items-start`}
-          role="alert"
+      {result && !said ? (
+        <Banner
+          kind={result.outcome.ok ? 'success' : 'danger'}
+          onDismiss={() => setResult(undefined)}
         >
-          <div>
-            <div>{actionResult.ok ? actionResult.message : actionResult.error.message}</div>
-            {!actionResult.ok && actionResult.error.hint ? (
-              <div className="small mt-1">{actionResult.error.hint}</div>
-            ) : null}
-            {actionResult.ok ? null : <Detail detail={actionResult.error.detail} />}
-          </div>
-          <button
-            type="button"
-            className="btn-close"
-            aria-label="Dismiss"
-            onClick={() => setActionResult(undefined)}
-          />
-        </div>
-      ) : null}
-
-      {stackResult && !editing ? (
-        <div
-          className={`alert ${stackResult.ok ? 'alert-success' : 'alert-danger'} d-flex justify-content-between align-items-start`}
-          role="alert"
-        >
-          <div>
-            <div>{stackResult.ok ? stackResult.message : stackResult.error.message}</div>
-            {!stackResult.ok && stackResult.error.hint ? (
-              <div className="small mt-1">{stackResult.error.hint}</div>
-            ) : null}
-            {stackResult.ok ? null : <Detail detail={stackResult.error.detail} />}
-          </div>
-          <button
-            type="button"
-            className="btn-close"
-            aria-label="Dismiss"
-            onClick={() => setStackResult(undefined)}
-          />
-        </div>
+          <OutcomeNote outcome={result.outcome} />
+        </Banner>
       ) : null}
 
       {/* The first-run state, not a failure: Portainer has several environments
@@ -1367,7 +1144,7 @@ function Panel(): ReactElement {
         </div>
       ) : null}
 
-      {loading && !error && !needsEnvironment ? (
+      {loading && !switching && !error && !needsEnvironment ? (
         <div className="text-muted" role="status">
           Loading…
         </div>
@@ -1395,167 +1172,40 @@ function Panel(): ReactElement {
               control,
               busyIds,
               onAction: requestAction,
-              onLogs: setViewing,
+              onLogs: (container) => setDialog({ kind: 'logs', container }),
               // Absent entirely, rather than disabled, on a server that cannot
               // serve a console at all: there is nothing an operator could do
               // about it, so a permanently dead button is only clutter.
-              ...(control?.console.available ? { onConsole: setShelling } : {}),
+              ...(control?.console.available
+                ? { onConsole: (container) => setDialog({ kind: 'console', container }) }
+                : {}),
             }}
-            stackActions={{ control, busyId: busyStack, onAction: requestStackAction }}
+            stackActions={{ control, busyIds, onAction: requestStackAction }}
             imageActions={{
               control,
               busyIds,
-              onRemove: (image) => {
-                setActionResult(undefined);
-                setDeletingImage(image);
-              },
+              onRemove: (image) => open({ kind: 'image', image }),
               usage,
             }}
-            onPrune={() => {
-              setActionResult(undefined);
-              setPruning(true);
-            }}
-            onPull={startPull}
-            onNewStack={() => {
-              setStackResult(undefined);
-              setEditing({ kind: 'new' });
-            }}
+            onPrune={() => open({ kind: 'prune' })}
+            onPull={() => open({ kind: 'pull' })}
+            onNewStack={() => open({ kind: 'editor', target: { kind: 'new' } })}
           />
         </div>
       ) : null}
 
-      {viewing ? (
-        <LogViewer
-          // Keyed by container: opening a different one starts a new viewer
-          // rather than reusing this one's buffer and its stream.
-          key={viewing.Id}
-          container={viewing}
-          instance={instance}
-          onClose={() => setViewing(undefined)}
-        />
-      ) : null}
-
-      {shelling ? (
-        <ConsoleDialog
-          // Keyed by container: opening a shell in a different one starts a
-          // new dialog rather than reusing this one's socket.
-          key={shelling.Id}
-          container={shelling}
-          instance={instance}
-          onClose={() => setShelling(undefined)}
-        />
-      ) : null}
-
-      {editing ? (
-        <StackEditor
-          key={editing.kind === 'existing' ? editing.stack.Id : 'new'}
-          target={editing}
-          instance={instance}
-          canDeploy={control?.allowPutControl === true}
-          busy={busyStack !== undefined}
-          result={stackResult}
-          onDeploy={(deployment) => void deployStack(deployment)}
-          onClose={() => setEditing(undefined)}
-        />
-      ) : null}
-
-      {deleting ? (
-        <StackDeleteDialog
-          stack={deleting}
-          busy={busyStack === deleting.Id}
-          onCancel={() => setDeleting(undefined)}
-          onConfirm={() => {
-            void runStack(
-              deleting,
-              () => apiSend('DELETE', `/stacks/${deleting.Id}`, instance),
-              'deleted',
-            ).then(() => setDeleting(undefined));
-          }}
-        />
-      ) : null}
-
-      {confirmingStack ? (
-        <StackConfirmDialog
-          stack={confirmingStack.stack}
-          action={confirmingStack.action}
-          busy={busyStack === confirmingStack.stack.Id}
-          onCancel={() => setConfirmingStack(undefined)}
-          onConfirm={() => sendStackAction(confirmingStack.stack, confirmingStack.action)}
-        />
-      ) : null}
-
-      {autoUpdating ? (
-        <StackAutoUpdateDialog
-          // The row from the latest read, so a webhook this dialog just
-          // created is the one it shows rather than the absence it opened on.
-          stack={normalizeStacks(payload).find((row) => row.Id === autoUpdating.Id) ?? autoUpdating}
-          {...(instanceBaseUrl === undefined ? {} : { baseUrl: instanceBaseUrl })}
-          busy={busyIds.has(AUTO_UPDATE_BUSY_KEY)}
-          {...(autoUpdateResult === undefined ? {} : { result: autoUpdateResult })}
-          onCancel={() => {
-            autoUpdateSeq.current += 1;
-            setAutoUpdating(undefined);
-          }}
-          onConfirm={saveAutoUpdate}
-        />
-      ) : null}
-
-      {deletingImage ? (
-        <ImageDeleteDialog
-          image={deletingImage}
-          users={imageUsers(usage, deletingImage.Id)}
-          busy={busyIds.has(deletingImage.Id)}
-          onCancel={() => setDeletingImage(undefined)}
-          onConfirm={() => removeImage(deletingImage)}
-        />
-      ) : null}
-
-      {pulling ? (
-        <ImagePullDialog
-          registries={registries}
-          {...(registriesError === undefined ? {} : { registriesError })}
-          busy={busyIds.has(PULL_BUSY_KEY)}
-          {...(pullResult === undefined ? {} : { result: pullResult })}
-          onCancel={() => setPulling(false)}
-          onConfirm={pullImage}
-        />
-      ) : null}
-
-      {pruning ? (
-        <ImagePruneDialog
-          reclaimable={reclaimableImageBytes(usage)}
-          busy={busyIds.has(PRUNE_BUSY_KEY)}
-          onCancel={() => setPruning(false)}
-          onConfirm={pruneImages}
-        />
-      ) : null}
-
-      {confirming ? (
-        <ConfirmDialog
-          request={confirming}
-          busy={busyIds.has(confirming.container.Id)}
-          onCancel={() => setConfirming(undefined)}
-          onConfirm={(options) => void runAction(confirming.container, confirming.action, options)}
-        />
-      ) : null}
+      {drawDialog()}
     </div>
   );
 }
 
-/**
- * What Portainer itself said about a failure, when it said anything.
- *
- * The plugin's paraphrase names the request; this names the field Portainer
- * objected to, which is the difference between "the update failed with 400"
- * and "yaml: line 5: did not find expected key".
- */
-function Detail({ detail }: { detail?: string }): ReactElement | null {
-  if (!detail) return null;
-  return (
-    <div className="small mt-1 font-monospace text-break" data-testid="portainer-detail">
-      {detail}
-    </div>
-  );
+/** What a prune did, in Docker's own figures rather than the panel's estimate. */
+function pruned(body: unknown): string {
+  const { deleted, reclaimed } = (body ?? {}) as { deleted?: unknown; reclaimed?: unknown };
+  const count = typeof deleted === 'number' ? deleted : 0;
+  if (count === 0) return 'Nothing to reclaim: no unused images were found';
+  const freed = typeof reclaimed === 'number' ? formatBytes(reclaimed) : '—';
+  return `${count} image${count === 1 ? '' : 's'} removed, ${freed} freed`;
 }
 
 function TabBody({
@@ -1681,29 +1331,6 @@ function ImagesTab({
 }
 
 /**
- * The registries the facade offered, made safe to render.
- *
- * `apiGet` casts whatever came back. A registry with no numeric id could not
- * be pulled through anyway, and a body that is not a list would throw from
- * `.map` during render — inside someone else's admin UI, which takes their
- * tree down and not just this panel.
- */
-function registryOptions(value: unknown): RegistryOption[] {
-  if (!Array.isArray(value)) return [];
-  const rows: RegistryOption[] = [];
-  for (const entry of value as Partial<RegistryOption>[]) {
-    if (typeof entry?.id !== 'number') continue;
-    rows.push({
-      id: entry.id,
-      name: typeof entry.name === 'string' && entry.name ? entry.name : `Registry ${entry.id}`,
-      ...(typeof entry.url === 'string' ? { url: entry.url } : {}),
-      authenticated: entry.authenticated === true,
-    });
-  }
-  return rows;
-}
-
-/**
  * A tab's rows, or none.
  *
  * `apiGet<TabPayload>` casts whatever came back; nothing checks it. A truthy
@@ -1714,13 +1341,4 @@ function registryOptions(value: unknown): RegistryOption[] {
  */
 function rowsOf<T>(value: T[] | undefined): T[] {
   return Array.isArray(value) ? value : [];
-}
-
-function isAbort(cause: unknown): boolean {
-  return cause instanceof Error && cause.name === 'AbortError';
-}
-
-function asApiError(cause: unknown): ApiError {
-  if (cause instanceof ApiError) return cause;
-  return new ApiError(0, cause instanceof Error ? cause.message : String(cause));
 }

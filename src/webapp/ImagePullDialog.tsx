@@ -1,14 +1,14 @@
 import type { ReactElement } from 'react';
 import { useEffect, useId, useRef, useState } from 'react';
-import { useDialogFocus } from './dialogfocus';
+import { apiGet, asApiError, isAbort } from './api';
 import { imageReferenceProblem } from './control';
-import type { ApiError } from './api';
+import { ActionDialog } from './Dialog';
+import type { Outcome } from './Outcome';
 
 /** A registry the plugin offered, as the picker needs it. */
-export interface RegistryOption {
+interface RegistryOption {
   id: number;
   name: string;
-  url?: string;
   authenticated: boolean;
 }
 
@@ -27,47 +27,47 @@ export interface RegistryOption {
  * authentication failure.
  */
 export function ImagePullDialog({
-  registries,
-  registriesError,
+  instance,
   busy,
-  result,
+  outcome,
   onCancel,
   onConfirm,
 }: {
-  /** Empty when Portainer has none, or has not answered yet. */
-  registries: readonly RegistryOption[];
-  /** Why the list is missing, when it could not be read. */
-  registriesError?: string;
+  instance: string | undefined;
   busy: boolean;
   /** The last attempt's outcome, kept in the dialog so it can be retried. */
-  result?: { ok: true; message: string } | { ok: false; error: ApiError };
+  outcome?: Outcome;
   onCancel: () => void;
   onConfirm: (request: { reference: string; registryId?: number }) => void;
 }): ReactElement {
   const [reference, setReference] = useState('');
   const [registry, setRegistry] = useState('');
+  /** What Portainer offered, or why that could not be read; undefined until it answers. */
+  const [offer, setOffer] = useState<{ registries: RegistryOption[]; problem?: string }>();
   const referenceRef = useRef<HTMLInputElement>(null);
   const referenceId = useId();
   const registryId = useId();
 
-  // Focus the box the operator has to fill in, unlike the destructive dialogs
-  // where focus lands on Cancel: there is nothing here to do by accident.
-  const dialogRef = useDialogFocus(referenceRef);
-
+  // Read here rather than on the poll: registries change when an operator adds
+  // one. A failure is shown rather than thrown, because an anonymous pull works
+  // without the list.
   useEffect(() => {
-    const onKey = (event: KeyboardEvent): void => {
-      if (event.key === 'Escape') onCancel();
-    };
-    document.addEventListener('keydown', onKey);
-    return () => document.removeEventListener('keydown', onKey);
-  }, [onCancel]);
+    const controller = new AbortController();
+    apiGet<{ registries?: unknown }>('/registries', instance, controller.signal)
+      .then((body) => setOffer({ registries: registryOptions(body.registries) }))
+      .catch((cause: unknown) => {
+        if (!isAbort(cause)) setOffer({ registries: [], problem: asApiError(cause).message });
+      });
+    return () => controller.abort();
+  }, [instance]);
 
-  const problem = imageReferenceProblem(reference);
-  const ready = reference.trim().length > 0 && problem === undefined && !busy;
+  const registries = offer?.registries ?? [];
   const chosen = registries.find((entry) => String(entry.id) === registry);
+  const problem = imageReferenceProblem(reference);
+  const ready = reference.trim().length > 0 && problem === undefined;
 
   const submit = (): void => {
-    if (!ready) return;
+    if (!ready || busy) return;
     onConfirm({
       reference: reference.trim(),
       ...(registry === '' ? {} : { registryId: Number(registry) }),
@@ -75,97 +75,93 @@ export function ImagePullDialog({
   };
 
   return (
-    <div
-      className="modal d-block"
-      role="dialog"
-      aria-modal="true"
-      aria-labelledby="portainer-image-pull-title"
-      ref={dialogRef}
-      style={{ background: 'rgba(0,0,0,0.5)' }}
+    <ActionDialog
+      title="Fetch an image"
+      action="Fetch"
+      working="Fetching…"
+      variant="primary"
+      busy={busy}
+      blocked={!ready}
+      // The box to fill in, unlike the destructive dialogs where focus lands on
+      // Cancel: there is nothing here to do by accident.
+      initialFocus={referenceRef}
+      outcome={outcome}
+      onCancel={onCancel}
+      onConfirm={submit}
     >
-      <div className="modal-dialog modal-dialog-centered">
-        <div className="modal-content">
-          <div className="modal-header">
-            <h5 className="modal-title" id="portainer-image-pull-title">
-              Fetch an image
-            </h5>
-          </div>
-          <div className="modal-body">
-            <div className="mb-3">
-              <label className="form-label small text-muted" htmlFor={referenceId}>
-                Image
-              </label>
-              <input
-                id={referenceId}
-                className="form-control form-control-sm font-monospace"
-                ref={referenceRef}
-                value={reference}
-                placeholder="ghcr.io/owner/app:1.4"
-                readOnly={busy}
-                aria-invalid={problem !== undefined}
-                onChange={(event) => setReference(event.target.value)}
-                onKeyDown={(event) => {
-                  if (event.key === 'Enter') submit();
-                }}
-              />
-              {problem ? <div className="form-text text-danger">{problem}</div> : null}
-            </div>
-
-            <div>
-              <label className="form-label small text-muted" htmlFor={registryId}>
-                Registry
-              </label>
-              <select
-                id={registryId}
-                className="form-select form-select-sm"
-                value={registry}
-                disabled={busy || registries.length === 0}
-                onChange={(event) => setRegistry(event.target.value)}
-              >
-                <option value="">None — pull anonymously</option>
-                {registries.map((entry) => (
-                  <option key={entry.id} value={String(entry.id)}>
-                    {entry.name}
-                    {entry.authenticated ? '' : ' (no credentials)'}
-                  </option>
-                ))}
-              </select>
-              {registriesError ? (
-                <div className="form-text text-danger">
-                  Portainer&apos;s registries could not be read: {registriesError}. An anonymous
-                  pull still works.
-                </div>
-              ) : registries.length === 0 ? (
-                <div className="form-text text-muted">
-                  Portainer has no registries configured, so only anonymous pulls are possible.
-                </div>
-              ) : chosen?.authenticated === false ? (
-                <div className="form-text text-muted">
-                  Portainer holds no credentials for this one, so the pull is anonymous either way.
-                </div>
-              ) : (
-                <div className="form-text text-muted">
-                  Credentials stay in Portainer — the plugin only names the registry.
-                </div>
-              )}
-            </div>
-
-            {result ? (
-              <p className={`small mt-3 mb-0 ${result.ok ? 'text-success' : 'text-danger'}`}>
-                {result.ok ? result.message : result.error.message}
-              </p>
-            ) : null}
-          </div>
-          <div className="modal-footer">
-            <button type="button" className="btn btn-secondary" onClick={onCancel}>
-              {busy ? 'Close' : 'Cancel'}
-            </button>
-            <button type="button" className="btn btn-primary" disabled={!ready} onClick={submit}>
-              {busy ? 'Fetching…' : 'Fetch'}
-            </button>
-          </div>
-        </div>
+      <div className="mb-3">
+        <label className="form-label small text-muted" htmlFor={referenceId}>
+          Image
+        </label>
+        <input
+          id={referenceId}
+          className="form-control form-control-sm font-monospace"
+          ref={referenceRef}
+          value={reference}
+          placeholder="ghcr.io/owner/app:1.4"
+          readOnly={busy}
+          aria-invalid={problem !== undefined}
+          onChange={(event) => setReference(event.target.value)}
+          onKeyDown={(event) => {
+            if (event.key === 'Enter') submit();
+          }}
+        />
+        {problem ? <div className="form-text text-danger">{problem}</div> : null}
       </div>
-    </div>
+
+      <label className="form-label small text-muted" htmlFor={registryId}>
+        Registry
+      </label>
+      <select
+        id={registryId}
+        className="form-select form-select-sm"
+        value={registry}
+        disabled={busy || registries.length === 0}
+        onChange={(event) => setRegistry(event.target.value)}
+      >
+        <option value="">None — pull anonymously</option>
+        {registries.map((entry) => (
+          <option key={entry.id} value={String(entry.id)}>
+            {entry.name}
+            {entry.authenticated ? '' : ' (no credentials)'}
+          </option>
+        ))}
+      </select>
+      <div className={`form-text ${offer?.problem ? 'text-danger' : 'text-muted'}`}>
+        {!offer
+          ? 'Asking Portainer for its registries…'
+          : offer.problem
+            ? `Portainer's registries could not be read: ${offer.problem}. An anonymous pull still works.`
+            : registries.length === 0
+              ? 'Portainer has no registries configured, so only anonymous pulls are possible.'
+              : chosen?.authenticated === false
+                ? 'Portainer holds no credentials for this one, so the pull is anonymous either way.'
+                : 'Credentials stay in Portainer — the plugin only names the registry.'}
+      </div>
+    </ActionDialog>
+  );
+}
+
+/**
+ * The registries the facade offered, made safe to render.
+ *
+ * `apiGet` casts whatever came back. A registry with no numeric id could not
+ * be pulled through anyway, and a body that is not a list would throw from
+ * `.map` during render — inside someone else's admin UI, which takes their
+ * tree down and not just this panel.
+ */
+function registryOptions(value: unknown): RegistryOption[] {
+  if (!Array.isArray(value)) return [];
+  return (value as Partial<RegistryOption>[]).flatMap((entry) =>
+    typeof entry?.id === 'number'
+      ? [
+          {
+            id: entry.id,
+            name:
+              typeof entry.name === 'string' && entry.name ? entry.name : `Registry ${entry.id}`,
+            authenticated: entry.authenticated === true,
+          },
+        ]
+      : [],
   );
 }

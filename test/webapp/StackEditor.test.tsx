@@ -1,7 +1,7 @@
 /**
  * @jest-environment jsdom
  */
-import { render, screen, waitFor } from '@testing-library/react';
+import { cleanup, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { ApiError } from '../../src/webapp/api';
 import { StackEditor, type StackDeployment } from '../../src/webapp/StackEditor';
@@ -42,6 +42,7 @@ const renderEditor = (
       target={{ kind: 'existing', stack: fileStack }}
       instance="boat"
       canDeploy
+      canPrune
       busy={false}
       onDeploy={onDeploy}
       onClose={onClose}
@@ -126,6 +127,31 @@ describe('StackEditor', () => {
     expect(deployment.env).toEqual([{ name: 'TZ', value: 'UTC' }]);
     expect(deployment.prune).toBe(true);
     expect(deployment.pullImage).toBe(false);
+  });
+
+  it('deploys an unchanged file when the images are to be pulled again', async () => {
+    // The only way to refresh a `:latest` stack that has no repository.
+    const user = userEvent.setup();
+    const { onDeploy } = renderEditor();
+    await waitFor(() =>
+      expect(screen.getByLabelText('Compose file')).toHaveValue('services:\n  influxdb:\n'),
+    );
+
+    await user.click(screen.getByLabelText('Pull images again'));
+    await user.click(screen.getByRole('button', { name: 'Deploy' }));
+
+    expect((onDeploy.mock.calls[0]?.[0] as StackDeployment).pullImage).toBe(true);
+  });
+
+  it('offers pruning only where it would be allowed, and never for a new stack', async () => {
+    renderEditor({ canPrune: false });
+    await screen.findByLabelText('Variable 1 name');
+    expect(screen.getByLabelText('Remove services no longer in the file')).toBeDisabled();
+    cleanup();
+
+    renderEditor({ target: { kind: 'new' } });
+    expect(screen.queryByLabelText('Remove services no longer in the file')).toBeNull();
+    expect(screen.queryByLabelText('Pull images again')).toBeNull();
   });
 
   it('drops a variable the operator removed', async () => {
@@ -393,6 +419,7 @@ describe('StackEditor', () => {
           target={{ kind: 'existing', stack: fileStack }}
           instance="boat"
           canDeploy
+          canPrune
           busy={false}
           onDeploy={jest.fn()}
           onClose={jest.fn()}
@@ -440,10 +467,15 @@ describe('StackEditor', () => {
 
   it('keeps a failed deploy on screen without throwing the file away', async () => {
     renderEditor({
-      result: { ok: false, error: new ApiError(400, 'Stack is deployed from a repository') },
+      outcome: {
+        ok: false,
+        error: new ApiError(400, 'The update failed with 400', undefined, 'yaml: line 5: no key'),
+      },
     });
 
-    expect(await screen.findByText('Stack is deployed from a repository')).toBeInTheDocument();
+    expect(await screen.findByText('The update failed with 400')).toBeInTheDocument();
+    // Portainer's own words with it: they are what says which line to fix.
+    expect(screen.getByText('yaml: line 5: no key')).toBeInTheDocument();
     // The editor is still here, still holding what was typed.
     expect(screen.getByLabelText('Compose file')).toBeInTheDocument();
   });

@@ -12,7 +12,7 @@ import { Terminal as Xterm } from '@xterm/xterm';
 // panel is served from a boat's own Signal K server, and a stylesheet that
 // arrives separately is one more request that can fail on a bad link.
 import xtermStyles from '@xterm/xterm/css/xterm.css';
-import type { Terminal, TerminalSize } from './terminal';
+import { isBreakOut, type Terminal, type TerminalSize } from './terminal';
 
 const STYLE_ID = 'signalk-portainer-xterm-styles';
 
@@ -41,6 +41,10 @@ export function createXtermTerminal(host: HTMLElement): Terminal {
     scrollback: 5000,
     cursorBlink: true,
   });
+  // xterm answers every key itself and stops it there, so the dialog never heard
+  // the one that leaves the terminal: a running shell could not be left by
+  // keyboard at all. Refused here, the key goes on up to the page.
+  terminal.attachCustomKeyEventHandler((event) => !isBreakOut(event));
   const fit = new FitAddon();
   terminal.loadAddon(fit);
   terminal.open(host);

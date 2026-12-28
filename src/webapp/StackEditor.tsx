@@ -1,8 +1,9 @@
 import type { ReactElement } from 'react';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { Stack } from '../types';
-import { ApiError, apiGet } from './api';
-import { useDialogFocus } from './dialogfocus';
+import { apiGet, asApiError, isAbort, type ApiError } from './api';
+import { Check, Dialog } from './Dialog';
+import { Failure, OutcomeNote, type Outcome } from './Outcome';
 import {
   envForRequest,
   envOf,
@@ -69,8 +70,9 @@ export function StackEditor({
   target,
   instance,
   canDeploy,
+  canPrune,
   busy,
-  result,
+  outcome,
   onDeploy,
   onClose,
 }: {
@@ -78,9 +80,11 @@ export function StackEditor({
   instance: string | undefined;
   /** False when the configuration does not allow writes; the form is read-only. */
   canDeploy: boolean;
+  /** Whether a deploy may also delete what the file no longer names. */
+  canPrune: boolean;
   busy: boolean;
   /** The outcome of the last deploy, kept here so it survives the poll. */
-  result?: { ok: true; message: string } | { ok: false; error: ApiError };
+  outcome?: Outcome;
   onDeploy: (deployment: StackDeployment) => void;
   onClose: () => void;
 }): ReactElement {
@@ -107,9 +111,6 @@ export function StackEditor({
   const [confirmingClose, setConfirmingClose] = useState(false);
 
   const closeRef = useRef<HTMLButtonElement>(null);
-  // Focus starts on Close, stays inside the dialog, and returns to the row the
-  // editor was opened from.
-  const dialogRef = useDialogFocus(closeRef);
 
   // The file is not in the stack list; it is a read of its own.
   useEffect(() => {
@@ -124,8 +125,8 @@ export function StackEditor({
         setLoading(false);
       })
       .catch((cause: unknown) => {
-        if (cause instanceof Error && cause.name === 'AbortError') return;
-        setLoadError(cause instanceof ApiError ? cause : new ApiError(0, String(cause)));
+        if (isAbort(cause)) return;
+        setLoadError(asApiError(cause));
         setLoading(false);
       });
     return () => controller.abort();
@@ -167,21 +168,13 @@ export function StackEditor({
     if (confirmingClose) closeRef.current?.focus();
   }, [confirmingClose]);
 
-  useEffect(() => {
-    const onKey = (event: KeyboardEvent): void => {
-      if (event.key !== 'Escape' || busy) return;
-      // Escape backs out of the discard prompt rather than answering it: the
-      // key that means "get me out of here" must never be the one that throws
-      // the file away.
-      if (confirmingClose) {
-        setConfirmingClose(false);
-        return;
-      }
-      requestClose();
-    };
-    document.addEventListener('keydown', onKey);
-    return () => document.removeEventListener('keydown', onKey);
-  }, [busy, confirmingClose, requestClose]);
+  const onEscape = useCallback((): void => {
+    // Escape backs out of the discard prompt rather than answering it: the key
+    // that means "get me out of here" must never be the one that throws the
+    // file away.
+    if (confirmingClose) setConfirmingClose(false);
+    else requestClose();
+  }, [confirmingClose, requestClose]);
 
   // Until the read lands, what is on screen is the masked copy from the stack
   // list, and the read is about to replace it along with anything typed over it.
@@ -209,7 +202,9 @@ export function StackEditor({
       ? creatingFromRepository
         ? repositoryUrl.trim().length > 0
         : content.trim().length > 0
-      : !fromGit && changed && content.trim().length > 0);
+      : // Asking for the images again is a change too, and for a file-based
+        // stack this is the only place to ask.
+        !fromGit && (changed || prune || pullImage) && content.trim().length > 0);
 
   const deploy = useCallback(() => {
     onDeploy({
@@ -249,257 +244,242 @@ export function StackEditor({
   const title = existing ? `Stack — ${existing.Name}` : 'New stack';
 
   return (
-    <div
-      className="modal d-block"
-      role="dialog"
-      aria-modal="true"
-      aria-labelledby="portainer-stack-title"
-      ref={dialogRef}
-      style={{ background: 'rgba(0,0,0,0.5)' }}
-    >
-      <div className="modal-dialog modal-xl modal-dialog-centered">
-        <div className="modal-content">
-          <div className="modal-header">
-            <h5 className="modal-title" id="portainer-stack-title">
-              {title}
-            </h5>
-          </div>
-
-          <div className="modal-body">
-            {!canDeploy ? (
-              <div className="alert alert-secondary py-2 small" role="alert">
-                Stack control is disabled in the plugin configuration, so this is read-only.
-              </div>
-            ) : null}
-
-            {fromGit ? (
-              <div className="alert alert-info py-2 small" role="alert">
-                This stack is deployed from {existing?.GitConfig?.URL}. Its file is shown as it was
-                deployed and cannot be edited here — deploying a file over it would detach it from
-                the repository. Change the file in git and use Redeploy.
-              </div>
-            ) : null}
-
-            {loadError ? (
-              <div className="alert alert-danger py-2" role="alert">
-                <div>{loadError.message}</div>
-                {loadError.hint ? <div className="small mt-1">{loadError.hint}</div> : null}
-                {/* Said plainly, because the box below is empty and an empty
-                    box is indistinguishable from a stack with no file. */}
-                <div className="small mt-1">
-                  The stack&apos;s compose file could not be read, so it is not shown and cannot be
-                  deployed from here. Close this and try again — deploying now would replace the
-                  file with whatever this box holds.
-                </div>
-              </div>
-            ) : null}
-
-            {result ? (
-              <div
-                className={`alert ${result.ok ? 'alert-success' : 'alert-danger'} py-2`}
-                role="alert"
-              >
-                <div>{result.ok ? result.message : result.error.message}</div>
-                {!result.ok && result.error.hint ? (
-                  <div className="small mt-1">{result.error.hint}</div>
-                ) : null}
-              </div>
-            ) : null}
-
-            {target.kind === 'new' ? (
-              <div className="row g-2 mb-3">
-                <div className="col-md-6">
-                  <label className="form-label small text-muted" htmlFor="portainer-stack-name">
-                    Name
-                  </label>
-                  <input
-                    id="portainer-stack-name"
-                    className="form-control form-control-sm"
-                    value={name}
-                    onChange={(event) => setName(event.target.value)}
-                  />
-                  {problem && name.length > 0 ? (
-                    <div className="form-text text-danger">{problem}</div>
-                  ) : null}
-                </div>
-                <div className="col-md-6">
-                  <label className="form-label small text-muted" htmlFor="portainer-stack-source">
-                    From
-                  </label>
-                  <select
-                    id="portainer-stack-source"
-                    className="form-select form-select-sm"
-                    value={source}
-                    onChange={(event) => setSource(event.target.value as 'file' | 'repository')}
-                  >
-                    <option value="file">a compose file</option>
-                    <option value="repository">a git repository</option>
-                  </select>
-                </div>
-              </div>
-            ) : null}
-
-            {creatingFromRepository ? (
-              <div className="row g-2 mb-3">
-                <div className="col-md-6">
-                  <label className="form-label small text-muted" htmlFor="portainer-stack-repo">
-                    Repository URL
-                  </label>
-                  <input
-                    id="portainer-stack-repo"
-                    className="form-control form-control-sm"
-                    value={repositoryUrl}
-                    onChange={(event) => setRepositoryUrl(event.target.value)}
-                    placeholder="https://github.com/you/stacks"
-                  />
-                </div>
-                <div className="col-md-3">
-                  <label className="form-label small text-muted" htmlFor="portainer-stack-ref">
-                    Reference
-                  </label>
-                  <input
-                    id="portainer-stack-ref"
-                    className="form-control form-control-sm"
-                    value={reference}
-                    onChange={(event) => setReference(event.target.value)}
-                    placeholder="refs/heads/main"
-                  />
-                </div>
-                <div className="col-md-3">
-                  <label className="form-label small text-muted" htmlFor="portainer-stack-path">
-                    Compose file
-                  </label>
-                  <input
-                    id="portainer-stack-path"
-                    className="form-control form-control-sm"
-                    value={composeFile}
-                    onChange={(event) => setComposeFile(event.target.value)}
-                    placeholder="docker-compose.yml"
-                  />
-                </div>
-                <div className="col-md-6">
-                  <label className="form-label small text-muted" htmlFor="portainer-stack-user">
-                    Username <span className="text-muted">(private repository only)</span>
-                  </label>
-                  <input
-                    id="portainer-stack-user"
-                    className="form-control form-control-sm"
-                    autoComplete="off"
-                    value={username}
-                    onChange={(event) => setUsername(event.target.value)}
-                  />
-                </div>
-                <div className="col-md-6">
-                  <label className="form-label small text-muted" htmlFor="portainer-stack-pass">
-                    Password or token
-                  </label>
-                  <input
-                    id="portainer-stack-pass"
-                    className="form-control form-control-sm"
-                    type="password"
-                    autoComplete="new-password"
-                    value={password}
-                    onChange={(event) => setPassword(event.target.value)}
-                  />
-                </div>
-              </div>
-            ) : (
-              <div className="mb-3">
-                <label className="form-label small text-muted" htmlFor="portainer-stack-file">
-                  Compose file
-                </label>
-                <textarea
-                  id="portainer-stack-file"
-                  className="form-control form-control-sm font-monospace"
-                  rows={16}
-                  spellCheck={false}
-                  readOnly={readOnly}
-                  value={loading ? '' : content}
-                  placeholder={
-                    loading
-                      ? 'Loading…'
-                      : loadError
-                        ? 'The compose file could not be read'
-                        : 'services:\n  app:\n    image: …'
-                  }
-                  onChange={(event) => setContent(event.target.value)}
-                />
-              </div>
-            )}
-
-            <EnvEditor rows={env} readOnly={readOnly} onChange={setEnv} />
-
-            {!fromGit ? (
-              <div className="d-flex gap-3 mt-3">
-                <Toggle
-                  id="portainer-stack-prune"
-                  label="Remove services no longer in the file"
-                  checked={prune}
-                  disabled={!canDeploy}
-                  onChange={setPrune}
-                />
-                <Toggle
-                  id="portainer-stack-pull"
-                  label="Pull images again"
-                  checked={pullImage}
-                  disabled={!canDeploy}
-                  onChange={setPullImage}
-                />
-              </div>
-            ) : null}
-          </div>
-
-          <div className="modal-footer">
-            {existing && !fromGit ? (
-              <span className="text-muted small me-auto">
-                {changed ? 'Unsaved changes' : 'No changes'}
+    <Dialog
+      title={title}
+      wide
+      initialFocus={closeRef}
+      onEscape={onEscape}
+      footer={
+        <>
+          {existing && !fromGit ? (
+            <span className="text-muted small me-auto">
+              {changed ? 'Unsaved changes' : 'No changes'}
+            </span>
+          ) : null}
+          {confirmingClose ? (
+            <>
+              <span className="text-danger small" role="alert">
+                Close without deploying? The edits are lost.
               </span>
-            ) : null}
-            {confirmingClose ? (
-              <>
-                <span className="text-danger small" role="alert">
-                  Close without deploying? The edits are lost.
-                </span>
+              <button
+                type="button"
+                className="btn btn-secondary"
+                ref={closeRef}
+                onClick={() => setConfirmingClose(false)}
+              >
+                Keep editing
+              </button>
+              <button type="button" className="btn btn-danger" onClick={onClose}>
+                Discard
+              </button>
+            </>
+          ) : (
+            <>
+              <button
+                type="button"
+                className="btn btn-secondary"
+                ref={closeRef}
+                disabled={busy}
+                onClick={requestClose}
+              >
+                Close
+              </button>
+              {!fromGit ? (
                 <button
                   type="button"
-                  className="btn btn-secondary"
-                  ref={closeRef}
-                  onClick={() => setConfirmingClose(false)}
+                  className="btn btn-primary"
+                  disabled={!deployable}
+                  title={canDeploy ? undefined : 'stack control is disabled in the configuration'}
+                  onClick={deploy}
                 >
-                  Keep editing
+                  {busy ? 'Deploying…' : existing ? 'Deploy' : 'Create'}
                 </button>
-                <button type="button" className="btn btn-danger" onClick={onClose}>
-                  Discard
-                </button>
-              </>
-            ) : (
-              <>
-                <button
-                  type="button"
-                  className="btn btn-secondary"
-                  ref={closeRef}
-                  disabled={busy}
-                  onClick={requestClose}
-                >
-                  Close
-                </button>
-                {!fromGit ? (
-                  <button
-                    type="button"
-                    className="btn btn-primary"
-                    disabled={!deployable}
-                    title={canDeploy ? undefined : 'stack control is disabled in the configuration'}
-                    onClick={deploy}
-                  >
-                    {busy ? 'Deploying…' : existing ? 'Deploy' : 'Create'}
-                  </button>
-                ) : null}
-              </>
-            )}
+              ) : null}
+            </>
+          )}
+        </>
+      }
+    >
+      {!canDeploy ? (
+        <div className="alert alert-secondary py-2 small" role="alert">
+          Stack control is disabled in the plugin configuration, so this is read-only.
+        </div>
+      ) : null}
+
+      {fromGit ? (
+        <div className="alert alert-info py-2 small" role="alert">
+          This stack is deployed from {existing?.GitConfig?.URL}. Its file is shown as it was
+          deployed and cannot be edited here — deploying a file over it would detach it from the
+          repository. Change the file in git and use Redeploy.
+        </div>
+      ) : null}
+
+      {loadError ? (
+        <div className="alert alert-danger py-2" role="alert">
+          <Failure error={loadError} />
+          {/* Said plainly, because the box below is empty and an empty
+              box is indistinguishable from a stack with no file. */}
+          <div className="small mt-1">
+            The stack&apos;s compose file could not be read, so it is not shown and cannot be
+            deployed from here. Close this and try again — deploying now would replace the file with
+            whatever this box holds.
           </div>
         </div>
-      </div>
-    </div>
+      ) : null}
+
+      {outcome ? (
+        <div className={`alert alert-${outcome.ok ? 'success' : 'danger'} py-2`} role="alert">
+          <OutcomeNote outcome={outcome} />
+        </div>
+      ) : null}
+
+      {target.kind === 'new' ? (
+        <div className="row g-2 mb-3">
+          <div className="col-md-6">
+            <label className="form-label small text-muted" htmlFor="portainer-stack-name">
+              Name
+            </label>
+            <input
+              id="portainer-stack-name"
+              className="form-control form-control-sm"
+              value={name}
+              onChange={(event) => setName(event.target.value)}
+            />
+            {problem && name.length > 0 ? (
+              <div className="form-text text-danger">{problem}</div>
+            ) : null}
+          </div>
+          <div className="col-md-6">
+            <label className="form-label small text-muted" htmlFor="portainer-stack-source">
+              From
+            </label>
+            <select
+              id="portainer-stack-source"
+              className="form-select form-select-sm"
+              value={source}
+              onChange={(event) => setSource(event.target.value as 'file' | 'repository')}
+            >
+              <option value="file">a compose file</option>
+              <option value="repository">a git repository</option>
+            </select>
+          </div>
+        </div>
+      ) : null}
+
+      {creatingFromRepository ? (
+        <div className="row g-2 mb-3">
+          <div className="col-md-6">
+            <label className="form-label small text-muted" htmlFor="portainer-stack-repo">
+              Repository URL
+            </label>
+            <input
+              id="portainer-stack-repo"
+              className="form-control form-control-sm"
+              value={repositoryUrl}
+              onChange={(event) => setRepositoryUrl(event.target.value)}
+              placeholder="https://github.com/you/stacks"
+            />
+          </div>
+          <div className="col-md-3">
+            <label className="form-label small text-muted" htmlFor="portainer-stack-ref">
+              Reference
+            </label>
+            <input
+              id="portainer-stack-ref"
+              className="form-control form-control-sm"
+              value={reference}
+              onChange={(event) => setReference(event.target.value)}
+              placeholder="refs/heads/main"
+            />
+          </div>
+          <div className="col-md-3">
+            <label className="form-label small text-muted" htmlFor="portainer-stack-path">
+              Compose file
+            </label>
+            <input
+              id="portainer-stack-path"
+              className="form-control form-control-sm"
+              value={composeFile}
+              onChange={(event) => setComposeFile(event.target.value)}
+              placeholder="docker-compose.yml"
+            />
+          </div>
+          <div className="col-md-6">
+            <label className="form-label small text-muted" htmlFor="portainer-stack-user">
+              Username <span className="text-muted">(private repository only)</span>
+            </label>
+            <input
+              id="portainer-stack-user"
+              className="form-control form-control-sm"
+              autoComplete="off"
+              value={username}
+              onChange={(event) => setUsername(event.target.value)}
+            />
+          </div>
+          <div className="col-md-6">
+            <label className="form-label small text-muted" htmlFor="portainer-stack-pass">
+              Password or token
+            </label>
+            <input
+              id="portainer-stack-pass"
+              className="form-control form-control-sm"
+              type="password"
+              autoComplete="new-password"
+              value={password}
+              onChange={(event) => setPassword(event.target.value)}
+            />
+          </div>
+        </div>
+      ) : (
+        <div className="mb-3">
+          <label className="form-label small text-muted" htmlFor="portainer-stack-file">
+            Compose file
+          </label>
+          <textarea
+            id="portainer-stack-file"
+            className="form-control form-control-sm font-monospace"
+            rows={16}
+            spellCheck={false}
+            readOnly={readOnly}
+            value={loading ? '' : content}
+            placeholder={
+              loading
+                ? 'Loading…'
+                : loadError
+                  ? 'The compose file could not be read'
+                  : 'services:\n  app:\n    image: …'
+            }
+            onChange={(event) => setContent(event.target.value)}
+          />
+        </div>
+      )}
+
+      <EnvEditor rows={env} readOnly={readOnly} onChange={setEnv} />
+
+      {/* Only for a stack that is already there: a new one has nothing to prune,
+          and pulls whatever it does not have. */}
+      {existing && !fromGit ? (
+        <div className="d-flex gap-3 mt-3">
+          <Check
+            label="Remove services no longer in the file"
+            checked={prune}
+            disabled={!canDeploy || !canPrune}
+            title={
+              canPrune
+                ? undefined
+                : 'That deletes containers; enable "Allow destructive operations" in the plugin configuration'
+            }
+            onChange={setPrune}
+          />
+          <Check
+            label="Pull images again"
+            checked={pullImage}
+            disabled={!canDeploy}
+            onChange={setPullImage}
+          />
+        </div>
+      ) : null}
+    </Dialog>
   );
 }
 
@@ -579,36 +559,6 @@ function EnvEditor({
           );
         })
       )}
-    </div>
-  );
-}
-
-function Toggle({
-  id,
-  label,
-  checked,
-  disabled,
-  onChange,
-}: {
-  id: string;
-  label: string;
-  checked: boolean;
-  disabled?: boolean;
-  onChange: (checked: boolean) => void;
-}): ReactElement {
-  return (
-    <div className="form-check">
-      <input
-        className="form-check-input"
-        type="checkbox"
-        id={id}
-        checked={checked}
-        disabled={disabled}
-        onChange={(event) => onChange(event.target.checked)}
-      />
-      <label className="form-check-label small" htmlFor={id}>
-        {label}
-      </label>
     </div>
   );
 }

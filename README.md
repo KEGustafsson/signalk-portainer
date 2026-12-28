@@ -229,8 +229,8 @@ can be shown on its own, and what is on screen can be downloaded as a text file.
 The buffer holds the last 5000 lines, and the view follows the tail only while
 you are already at the bottom of it.
 
-Streaming uses Server-Sent Events, so it inherits the Signal K session cookie
-and reconnects on its own. A container started without a TTY has its stdout and
+Streaming uses Server-Sent Events, so it inherits the Signal K session cookie. A
+stream that stops says why and offers to start again. A container started without a TTY has its stdout and
 stderr demultiplexed, so each line arrives labelled with the stream it came
 from; a container started _with_ a TTY has no such separation — Docker merges
 stderr into stdout before the plugin sees it — so every line from one of those
@@ -268,11 +268,13 @@ it.
 ### Stacks
 
 Each row offers what applies to it: a running stack is stopped and a stopped one
-started, never both, and Redeploy appears only for a stack that has a
+started, never both, one whose deploy failed can be stopped, and Redeploy appears only for a stack that has a
 repository. **Edit** opens the compose file and the stack's environment
 variables side by side, with toggles for pruning and re-pulling, and a Deploy
 that stays disabled until something changes. **New stack** creates one from a
-file or from a repository. Destructive and disruptive stack actions are
+file or from a repository. Ticking **Pull images again** is reason enough to
+deploy an unchanged file, which is how a stack on `:latest` is brought up to date.
+Destructive and disruptive stack actions are
 confirmed first, in a dialog that names the stack. The delete dialog says
 plainly that the stack's volumes are **left in place**: Portainer CE offers no
 way to remove them with the stack, so that is a separate step in Portainer
@@ -300,8 +302,8 @@ from, and a full card takes Signal K down with it. Above the table sit the image
 count, what the layers cost and what a prune would free — Docker's own figures,
 taken from `/system/df` rather than summed from the rows, because two images
 built on one base share those layers and adding both sizes counts them twice.
-That read is made when the tab is opened and again after a prune, not on the
-ten-second poll: it walks the layer store, which is seconds of work each time.
+That read is made when the tab is opened and again after a change made from it,
+not on the ten-second poll: it walks the layer store, which is seconds of work each time.
 
 **Reclaim space** deletes untagged layers, which nothing could deploy from. A
 checkbox widens it to every image no container is using — off by default,
@@ -483,7 +485,7 @@ enabled instance (`/instances` and `/health` span them all, and
 | `GET /containers/:id/stats`                | one reading of CPU, memory, network and block I/O — Docker samples twice, so it takes about a second  |
 | `GET /containers/:id/top`                  | the processes running inside a container                                                              |
 | `GET /swarm/services` `/swarm/nodes`       | 404 unless the daemon is a swarm                                                                      |
-| `GET /control`                             | what the UI may offer, and whether self-protection is active                                          |
+| `GET /control`                             | what the UI may offer, the environment in use, and whether self-protection is active                  |
 | `POST /containers/:id/:action`             | `start` · `stop` · `restart` · `kill` · `pause` · `unpause` · `recreate` (needs destructive)          |
 | `POST /containers/:id/exec`                | a console ticket, redeemed on `ws://…/plugins/signalk-portainer/console?ticket=`                      |
 | `POST /console/resize`                     | `{ session, cols, rows }` — the size of an open console's terminal                                    |

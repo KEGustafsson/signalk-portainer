@@ -6,11 +6,10 @@
  * rather than leaving a click to end in a 403.
  */
 
-import type { Stack } from '../types';
-import type { ControlState } from './control';
+import { StackStatus, type Stack } from '../types';
+import type { ActionState, ControlState } from './control';
 
-export const STACK_ACTIONS = ['edit', 'start', 'stop', 'redeploy', 'autoupdate', 'delete'] as const;
-export type StackAction = (typeof STACK_ACTIONS)[number];
+export type StackAction = 'edit' | 'start' | 'stop' | 'redeploy' | 'autoupdate' | 'delete';
 
 const LABELS: Record<StackAction, string> = {
   edit: 'Edit',
@@ -27,11 +26,19 @@ export function stackActionLabel(action: StackAction): string {
 
 /** 1 = swarm, 2 = compose, 3 = kubernetes. */
 const KUBERNETES = 3;
-/** Portainer's stack status: 1 = active, 2 = inactive. */
-const ACTIVE = 1;
 
-export function isActive(stack: Stack): boolean {
-  return stack.Status === ACTIVE;
+/** How a stack's status reads in the table, with the Bootstrap colour it gets. */
+export function stackStatus(stack: Stack): { label: string; colour: string } {
+  switch (stack.Status) {
+    case StackStatus.Active:
+      return { label: 'active', colour: 'success' };
+    case StackStatus.Deploying:
+      return { label: 'deploying', colour: 'warning' };
+    case StackStatus.Error:
+      return { label: 'failed', colour: 'danger' };
+    default:
+      return { label: 'inactive', colour: 'secondary' };
+  }
 }
 
 /** Whether the stack's file lives in a repository rather than in Portainer. */
@@ -42,14 +49,17 @@ export function isFromGit(stack: Stack): boolean {
 /**
  * The actions worth offering for this stack.
  *
- * A stopped stack is started, a running one is stopped — never both, since
- * Docker refuses the one that does not apply and a button that always fails is
- * worse than no button. Redeploy appears only for a stack that has a repository
+ * A stopped stack is started, any other is stopped — never both, since the one
+ * that does not apply is refused and a button that always fails is worse than no
+ * button. A failed deploy is stopped too: Portainer will not start one, and its
+ * containers may well be up. One still deploying takes neither. Redeploy appears only for a stack that has a repository
  * to redeploy from.
  */
 export function stackActionsFor(stack: Stack): StackAction[] {
   const actions: StackAction[] = ['edit'];
-  if (stack.Type !== KUBERNETES) actions.push(isActive(stack) ? 'stop' : 'start');
+  if (stack.Type !== KUBERNETES && stack.Status !== StackStatus.Deploying) {
+    actions.push(stackStatus(stack).label === 'inactive' ? 'start' : 'stop');
+  }
   // Both only for a git stack: there is nothing to redeploy from otherwise,
   // and auto-update is Portainer re-reading the repository, which a stack
   // without one cannot do. Portainer accepts the setting on its git create
@@ -57,12 +67,6 @@ export function stackActionsFor(stack: Stack): StackAction[] {
   if (isFromGit(stack)) actions.push('redeploy', 'autoupdate');
   actions.push('delete');
   return actions;
-}
-
-export interface StackActionState {
-  enabled: boolean;
-  /** Why it is disabled, shown as the button's tooltip. */
-  reason?: string;
 }
 
 /**
@@ -84,9 +88,8 @@ export const STACK_CONTROL_DISABLED =
  */
 export function stackActionState(
   control: ControlState | undefined,
-  stack: Stack,
   action: StackAction,
-): StackActionState {
+): ActionState {
   if (action === 'edit') return { enabled: true };
 
   if (!control) {
@@ -100,15 +103,6 @@ export function stackActionState(
       enabled: false,
       reason:
         'deleting a stack is destructive; enable "Allow destructive operations" in the plugin configuration',
-    };
-  }
-  if (action === 'redeploy' && !isFromGit(stack)) {
-    return { enabled: false, reason: 'this stack has no repository to redeploy from' };
-  }
-  if (action === 'autoupdate' && !isFromGit(stack)) {
-    return {
-      enabled: false,
-      reason: 'auto-update re-reads the stack’s repository, and this stack has none',
     };
   }
   return { enabled: true };
