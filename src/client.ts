@@ -4,7 +4,7 @@ import { Agent, getGlobalDispatcher, fetch as undiciFetch, type Dispatcher } fro
 import { TtlCache, TTL } from './cache';
 import { messageOf, PortainerError } from './errors';
 import { LogDemuxer, type LogFrame } from './logframes';
-import { redactValue } from './redact';
+import { redactText, redactValue } from './redact';
 import {
   EDGE_ENVIRONMENT_TYPES,
   EnvironmentType,
@@ -2265,7 +2265,7 @@ function parseJsonBody<T>(text: string, res: Response, method: string, path: str
       hint: looksLikeHtml
         ? 'this looks like a web page rather than the API — check the base URL, and whether a login page or captive portal is answering instead of Portainer'
         : 'the answer could not be parsed — check the base URL points at Portainer itself',
-      body: redactValue(text.slice(0, 500)),
+      body: redactText(text).slice(0, 500),
     });
   }
 }

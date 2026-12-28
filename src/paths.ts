@@ -12,8 +12,10 @@ import type { DockerContainer } from './types';
 const COMPOSE_PROJECT = 'com.docker.compose.project';
 const COMPOSE_SERVICE = 'com.docker.compose.service';
 const COMPOSE_ONE_OFF = 'com.docker.compose.oneoff';
+const COMPOSE_NUMBER = 'com.docker.compose.container-number';
 const SWARM_NAMESPACE = 'com.docker.stack.namespace';
 const SWARM_SERVICE = 'com.docker.swarm.service.name';
+const SWARM_TASK = 'com.docker.swarm.task.name';
 
 /**
  * A Signal K path segment: lowercase, alphanumerics and underscores only.
@@ -98,18 +100,26 @@ export function containerKey(container: DockerContainer): ContainerKey {
 }
 
 /**
- * Whether a container speaks for the service it is labelled with.
- *
- * A service's labels outnumber the service. While compose recreates one, the
- * replacement waits in `created` beside the container it will replace; and Swarm
- * keeps every task it has retired, exited, under the same name. Counted as rivals
- * for the key, either would move a running service off its own path, and a watch
- * on it would report a container that does not exist.
+ * A container's place in its service: which of its replicas it is. Anything that
+ * is not part of one stands for itself.
  */
-function isCurrent(container: DockerContainer, source: KeySource): boolean {
-  if (source === 'compose') return container.State !== 'created';
-  if (source === 'swarm') return container.State === 'running';
-  return true;
+function placeOf(container: DockerContainer, source: KeySource): string {
+  const labels = container.Labels ?? {};
+  const place =
+    source === 'compose'
+      ? labels[COMPOSE_NUMBER]
+      : source === 'swarm'
+        ? // "<service>.<slot>.<task id>", the last of which changes every time.
+          labels[SWARM_TASK]?.replace(/\.[^.]*$/, '')
+        : undefined;
+  return place ?? container.Id;
+}
+
+/** Of two containers in one place, whether the first is the one to go by. */
+function outranks(container: DockerContainer, rival: DockerContainer): boolean {
+  const running = container.State === 'running';
+  if (running !== (rival.State === 'running')) return running;
+  return container.Created > rival.Created;
 }
 
 /**
@@ -121,23 +131,30 @@ function isCurrent(container: DockerContainer, source: KeySource): boolean {
  * Sorted by container id first, so the same set of containers always produces
  * the same assignment regardless of the order Docker listed them in.
  *
- * A container that is only standing in line behind its service's current one is
- * left out of the answer: it has no path of its own.
+ * A place in a service is spoken for by one container. While compose recreates
+ * it the replacement waits in `created` beside the one it will replace, and Swarm
+ * keeps every task it has retired, all of them labelled the same. Counted as
+ * rivals for the key, either would move a running service off its own path, and a
+ * watch on it would report a container that does not exist. The others are left
+ * out of the answer: they have no path of their own.
  */
 export function assignKeys(containers: DockerContainer[]): Map<string, ContainerKey> {
+  const places = new Map<string, DockerContainer>();
+  for (const container of containers) {
+    const { key, source } = containerKey(container);
+    const place = `${key}/${placeOf(container, source)}`;
+    const rival = places.get(place);
+    if (!rival || outranks(container, rival)) places.set(place, container);
+  }
+
   const byKey = new Map<string, DockerContainer[]>();
-  const ordered = [...containers].sort((a, b) => a.Id.localeCompare(b.Id));
+  const ordered = [...places.values()].sort((a, b) => a.Id.localeCompare(b.Id));
 
   for (const container of ordered) {
     const { key } = containerKey(container);
     const bucket = byKey.get(key);
     if (bucket) bucket.push(container);
     else byKey.set(key, [container]);
-  }
-
-  for (const [key, bucket] of byKey) {
-    const current = bucket.filter((entry) => isCurrent(entry, containerKey(entry).source));
-    if (current.length > 0) byKey.set(key, current);
   }
 
   // Every unshared key is claimed before any disambiguated one is built, so a

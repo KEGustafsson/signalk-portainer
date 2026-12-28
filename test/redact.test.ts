@@ -59,6 +59,16 @@ describe('redactValue', () => {
     });
   });
 
+  it('takes a long line a container made up in its stride', () => {
+    // Every word of these is a place a match could start, and each was followed
+    // to the end of the line: a hundred kilobytes held the whole server for
+    // seconds.
+    const startedAt = performance.now();
+    redactText('a-'.repeat(50_000));
+    redactText('eyJ-'.repeat(25_000));
+    expect(performance.now() - startedAt).toBeLessThan(1_000);
+  });
+
   it('matches secret keys regardless of separators or casing', () => {
     expect(
       redactValue({

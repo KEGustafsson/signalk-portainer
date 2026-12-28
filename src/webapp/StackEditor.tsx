@@ -149,18 +149,18 @@ export function StackEditor({
    * The deploy path already keeps the editor open when a deploy fails, because
    * closing it would throw away work an error message asked the operator to
    * redo. Closing by hand throws away exactly the same work, and the footer has
-   * been saying "Unsaved changes" the whole time — so it asks first. Not while
-   * a deploy is in flight: Close is disabled then, for the same reason Escape
-   * is ignored.
+   * been saying "Unsaved changes" the whole time — so it asks first. While a
+   * deploy is in flight too: closing does not stop it, and how it went is then
+   * said on the page, but a link that drops can leave it hanging for minutes and
+   * the panel has to stay reachable behind it.
    */
   const requestClose = useCallback((): void => {
-    if (busy) return;
     if (changed) {
       setConfirmingClose(true);
       return;
     }
     onClose();
-  }, [busy, changed, onClose]);
+  }, [changed, onClose]);
 
   // Focus lands on the safe answer the moment the question appears, so a
   // stray Enter keeps the file rather than throwing it away.
@@ -259,7 +259,9 @@ export function StackEditor({
           {confirmingClose ? (
             <>
               <span className="text-danger small" role="alert">
-                Close without deploying? The edits are lost.
+                {busy
+                  ? 'Close while it is deploying? If that fails, the edits are lost.'
+                  : 'Close without deploying? The edits are lost.'}
               </span>
               <button
                 type="button"
@@ -279,7 +281,6 @@ export function StackEditor({
                 type="button"
                 className="btn btn-secondary"
                 ref={closeRef}
-                disabled={busy}
                 onClick={requestClose}
               >
                 Close

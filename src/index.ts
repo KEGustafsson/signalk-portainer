@@ -98,17 +98,26 @@ const plugin = (app: SignalKApp): SignalKPlugin => {
 
   // Redaction happens once, here, so no host callback can ever receive a raw
   // message: setPluginStatus/setPluginError persist their text in the server.
-  const setStatus = (message: string): void => {
+  //
+  // Nor twice: a probe that goes on failing is asked again on every poll, and an
+  // operator learns to ignore a channel that repeats itself.
+  let said: string | undefined;
+  const say = (message: string, publish: (safe: string) => void): void => {
     const safe = redactText(withProblems(message));
-    app.setPluginStatus(safe);
-    app.debug(safe);
+    if (safe === said) return;
+    said = safe;
+    publish(safe);
   };
-
-  const setError = (message: string): void => {
-    const safe = redactText(withProblems(message));
-    app.setPluginError(safe);
-    app.error(safe);
-  };
+  const setStatus = (message: string): void =>
+    say(message, (safe) => {
+      app.setPluginStatus(safe);
+      app.debug(safe);
+    });
+  const setError = (message: string): void =>
+    say(message, (safe) => {
+      app.setPluginError(safe);
+      app.error(safe);
+    });
 
   /**
    * The status line, kept current by the poller.
@@ -282,6 +291,7 @@ const plugin = (app: SignalKApp): SignalKPlugin => {
         // stale summary here is what makes the first healthy poll report
         // nothing at all.
         lastHealth = undefined;
+        said = undefined;
         configProblems = [];
         rawOptions = options;
         config = normalizeConfig(options);

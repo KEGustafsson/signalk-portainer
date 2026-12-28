@@ -430,6 +430,27 @@ describe('Watchdog', () => {
     });
   });
 
+  it('listens to the watch that can see the container, not the one with its old id', () => {
+    // Recreated, the container has a new id. The watch still holding the old one
+    // came first, kept their shared path and said the container did not exist —
+    // and when it really did stop, said nothing.
+    const watchdog = new Watchdog('system.docker', [
+      { instance: 'boat', container: 'c1f0e2a3' },
+      { instance: 'boat', container: 'ais-logger' },
+    ]);
+    const recreated = (State: string) => up([container({ Id: 'ffff0000ffff0000', State })]);
+    watchdog.evaluate('boat', up());
+
+    for (let poll = 0; poll < 3; poll += 1) {
+      const said = watchdog.evaluate('boat', recreated('running'));
+      expect(Object.values(states(said))).not.toContain('alarm');
+    }
+    const stopped = watchdog.evaluate('boat', recreated('exited'));
+    expect(stopped.map((entry) => entry.value.message)).toEqual([
+      'Container ais-logger is exited on boat',
+    ]);
+  });
+
   it('raises one alarm for a container watched by name and by id', () => {
     const watchdog = new Watchdog('system.docker', [
       { instance: 'boat', container: 'ais-logger' },

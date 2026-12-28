@@ -81,6 +81,10 @@ describe('the key that leaves the terminal', () => {
     expect(press({ key: 'å', code: 'BracketRight', ctrlKey: true })).toBe(false);
   });
 
+  it('is not how the page is zoomed where that key is a plus', () => {
+    expect(press({ key: '+', code: 'BracketRight', ctrlKey: true })).toBe(true);
+  });
+
   it('is not how a Nordic keyboard types a bracket into the shell', () => {
     // AltGr is reported as Ctrl and Alt together on Windows.
     expect(press({ key: ']', code: 'Digit9', ctrlKey: true, altKey: true })).toBe(true);

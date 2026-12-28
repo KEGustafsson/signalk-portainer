@@ -96,63 +96,69 @@ describe('containerKey', () => {
   });
 });
 
-describe('a service with more containers than it is running', () => {
-  const compose = (overrides: Partial<DockerContainer>, labels: Record<string, string> = {}) =>
+describe('a service with more containers than it has places', () => {
+  const compose = (Id: string, State: string, labels: Record<string, string> = {}, Created = 1) =>
     container({
+      Id,
+      State,
+      Created,
       Labels: {
         'com.docker.compose.project': 'boat',
         'com.docker.compose.service': 'ais',
+        'com.docker.compose.container-number': '1',
         ...labels,
       },
-      ...overrides,
     });
-  const task = (Id: string, State: string) =>
-    container({ Id, State, Labels: { 'com.docker.swarm.service.name': 'boat_ais' } });
+  const task = (Id: string, State: string, Created: number, slot = 1) =>
+    container({
+      Id,
+      State,
+      Created,
+      Labels: {
+        'com.docker.swarm.service.name': 'boat_ais',
+        'com.docker.swarm.task.name': `boat_ais.${slot}.${Id}`,
+      },
+    });
+  /** The key each container ends up with, by id. */
+  const keyed = (...containers: DockerContainer[]) =>
+    Object.fromEntries([...assignKeys(containers)].map(([id, { key }]) => [id, key]));
+
+  const OLD = 'aaaa1111bbbb2222';
+  const NEW = 'cccc3333dddd4444';
 
   it('is not moved off its path by a one-off `compose run`', () => {
-    const keys = assignKeys([
-      compose({ Id: 'aaaa1111bbbb2222' }),
-      compose(
-        { Id: 'cccc3333dddd4444', Names: ['/boat-ais-run-1'] },
-        { 'com.docker.compose.oneoff': 'True' },
-      ),
-    ]);
-
-    expect(keys.get('aaaa1111bbbb2222')?.key).toBe('boat_ais');
-    expect(keys.get('cccc3333dddd4444')?.key).toBe('boat_ais_run_1');
+    const run = {
+      ...compose(NEW, 'running', { 'com.docker.compose.oneoff': 'True' }),
+      Names: ['/boat-ais-run-1'],
+    };
+    expect(keyed(compose(OLD, 'running'), run)).toEqual({
+      [OLD]: 'boat_ais',
+      [NEW]: 'boat_ais_run_1',
+    });
   });
 
-  it('keeps its path while its replacement waits to take over', () => {
-    const keys = assignKeys([
-      compose({ Id: 'aaaa1111bbbb2222' }),
-      compose({ Id: 'cccc3333dddd4444', State: 'created' }),
-    ]);
-
-    expect(keys.get('aaaa1111bbbb2222')?.key).toBe('boat_ais');
-    expect(keys.has('cccc3333dddd4444')).toBe(false);
+  it('keeps its path all the way through a recreate', () => {
+    const next = compose(NEW, 'created', {}, 2);
+    expect(keyed(compose(OLD, 'running'), next)).toEqual({ [OLD]: 'boat_ais' });
+    // Stopped, the old one is on its way out, and "exited" is not what became of
+    // the service: that would sound the watchdog on every `compose up`.
+    expect(keyed(compose(OLD, 'exited'), next)).toEqual({ [NEW]: 'boat_ais' });
   });
 
-  it('answers for a container that is only created when there is no other', () => {
-    const keys = assignKeys([compose({ Id: 'cccc3333dddd4444', State: 'created' })]);
-    expect(keys.get('cccc3333dddd4444')?.key).toBe('boat_ais');
+  it('is not moved by the tasks Swarm retires, nor while none is running', () => {
+    // An update stops the old task before it starts the new one.
+    const history = [task('eeee5555ffff6666', 'exited', 1), task(OLD, 'exited', 2)];
+    expect(keyed(...history, task(NEW, 'running', 3))).toEqual({ [NEW]: 'boat_ais' });
+    expect(keyed(...history, task(NEW, 'created', 3))).toEqual({ [NEW]: 'boat_ais' });
+    expect(keyed(...history)).toEqual({ [OLD]: 'boat_ais' });
   });
 
-  it('is not moved by the retired tasks Swarm keeps', () => {
-    const keys = assignKeys([
-      task('aaaa1111bbbb2222', 'exited'),
-      task('cccc3333dddd4444', 'running'),
-    ]);
-
-    expect(keys.get('cccc3333dddd4444')?.key).toBe('boat_ais');
-    expect(keys.has('aaaa1111bbbb2222')).toBe(false);
-  });
-
-  it('still tells replicas apart', () => {
-    const keys = assignKeys([
-      compose({ Id: 'aaaa1111bbbb2222' }),
-      compose({ Id: 'cccc3333dddd4444' }),
-    ]);
-    expect(new Set([...keys.values()].map((entry) => entry.key)).size).toBe(2);
+  it('tells replicas apart, and the same way when one of them is down', () => {
+    const both = keyed(task(OLD, 'running', 1), task(NEW, 'running', 1, 2));
+    expect(new Set(Object.values(both)).size).toBe(2);
+    expect(keyed(task(OLD, 'running', 1), task(NEW, 'exited', 1, 2))).toEqual(both);
+    const scaled = compose(NEW, 'running', { 'com.docker.compose.container-number': '2' });
+    expect(Object.keys(keyed(compose(OLD, 'running'), scaled))).toHaveLength(2);
   });
 });
 

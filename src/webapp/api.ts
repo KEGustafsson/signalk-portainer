@@ -57,16 +57,8 @@ export function apiUrl(path: string, instance?: string): string {
   return `${BASE}${path}${query}`;
 }
 
-/**
- * How long a read may take before the panel gives up on it and says so.
- *
- * Reads only. A deploy or a pull is given as long as the operator configured,
- * minutes by default, and the plugin always answers when that runs out. Given up
- * on here first, one that was going fine was reported as a lost connection, with
- * the button live again to send it twice. A connection that really is lost ends
- * the request by itself.
- */
-const READ_TIMEOUT_MS = 30_000;
+/** How long a request may take before the panel gives up on it and says so. */
+const REQUEST_TIMEOUT_MS = 30_000;
 
 /**
  * The signal a request runs under: the caller's, with a deadline attached.
@@ -86,7 +78,7 @@ interface Deadline {
 
 function withDeadline(caller: AbortSignal | undefined, limited: boolean): Deadline {
   const deadline = new AbortController();
-  const timer = limited ? setTimeout(() => deadline.abort(), READ_TIMEOUT_MS) : undefined;
+  const timer = limited ? setTimeout(() => deadline.abort(), REQUEST_TIMEOUT_MS) : undefined;
   const expired = (): boolean => deadline.signal.aborted && caller?.aborted !== true;
 
   if (!caller) {
@@ -118,8 +110,9 @@ async function request<T>(
   instance?: string,
   signal?: AbortSignal,
   payload?: unknown,
+  limited = true,
 ): Promise<T> {
-  const deadline = withDeadline(signal, method === 'GET');
+  const deadline = withDeadline(signal, limited);
   try {
     return await send<T>(method, path, instance, payload, deadline);
   } finally {
@@ -135,7 +128,7 @@ async function request<T>(
 function timedOut(): ApiError {
   return new ApiError(
     0,
-    `The request timed out after ${READ_TIMEOUT_MS / 1000} seconds`,
+    `The request timed out after ${REQUEST_TIMEOUT_MS / 1000} seconds`,
     'Signal K did not answer — the connection may have dropped. Check the server is reachable, then try again.',
   );
 }
@@ -228,4 +221,27 @@ export async function apiSend<T>(
   body?: unknown,
 ): Promise<T> {
   return request<T>(method, path, instance, signal, body);
+}
+
+/** One change to something in Docker or Portainer. */
+export interface Change {
+  method: 'POST' | 'PUT' | 'DELETE';
+  path: string;
+  body?: unknown;
+}
+
+/**
+ * Makes a change, and waits for it for as long as it takes.
+ *
+ * A deploy or a pull is given as long as the operator configured, minutes by
+ * default, and the plugin always answers when that runs out. Given up on here
+ * first, one that was going fine was reported as a lost connection, with the
+ * button live again to send it twice. A connection that really is lost ends the
+ * request by itself.
+ */
+export async function apiChange(
+  { method, path, body }: Change,
+  instance?: string,
+): Promise<unknown> {
+  return request<unknown>(method, path, instance, undefined, body, false);
 }

@@ -141,11 +141,18 @@ export class Watchdog {
     const keys = assignKeys(snapshot.containers);
     const spoken = new Set<string>();
 
-    for (const entry of watched) {
-      const found = snapshot.containers.find((container) =>
+    const looked = watched.map((entry) => ({
+      entry,
+      found: snapshot.containers.find((container) =>
         matchesContainerRef(container, keys.get(container.Id)?.key ?? '', entry.container),
-      );
+      ),
+    }));
+    // Those that found something first. An id outlives the container it named, and
+    // a watch still holding one would otherwise claim the path of the container
+    // that took its place, and speak over the watch that can see it.
+    looked.sort((a, b) => Number(!a.found) - Number(!b.found));
 
+    for (const { entry, found } of looked) {
       // While the container exists its own key names the path, so the alarm
       // sits beside the container's data paths. While it does not, the last
       // path used is kept — and the configured name only when there is none.

@@ -251,6 +251,9 @@ it('follows an environment switch made from another browser', async () => {
     return undefined;
   });
   expect(screen.getByText('pi')).toBeInTheDocument();
+  fireEvent.click(screen.getByRole('tab', { name: 'Stacks' }));
+  await settled();
+  fireEvent.click(screen.getByRole('button', { name: 'New stack' }));
 
   theirs = 2;
   fireEvent(document, new Event('visibilitychange'));
@@ -258,6 +261,9 @@ it('follows an environment switch made from another browser', async () => {
 
   expect(screen.getByText('nas')).toBeInTheDocument();
   expect(screen.queryByText('pi')).toBeNull();
+  // What was open belonged to the last one. It does not go without a word.
+  expect(screen.queryByRole('dialog')).toBeNull();
+  expect(screen.getByRole('alert')).toHaveTextContent('switched from somewhere else');
 });
 
 it('reads Signal K’s own refusal as the session having expired', async () => {

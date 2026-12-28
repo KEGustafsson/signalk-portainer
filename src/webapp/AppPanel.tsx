@@ -11,7 +11,7 @@ import type {
   DockerVolume,
   Stack,
 } from '../types';
-import { apiGet, apiSend, asApiError, isAbort, type ApiError } from './api';
+import { apiChange, apiGet, apiSend, asApiError, isAbort, type ApiError, type Change } from './api';
 import { ConfirmDialog, type ConfirmRequest } from './ConfirmDialog';
 import { ConsoleDialog } from './ConsoleDialog';
 import { ImageDeleteDialog } from './ImageDeleteDialog';
@@ -90,9 +90,9 @@ type OpenDialog =
 
 /** Something to change, and what the panel does around it. */
 interface Operation {
+  change: Change;
   /** What is held busy until it is over; see `busyIds`. */
   key: string;
-  send: () => Promise<unknown>;
   /** What to say once it worked. */
   done: (body: unknown) => string;
   /** The dialog it was asked from. */
@@ -280,8 +280,8 @@ function Panel(): ReactElement {
   );
 
   /**
-   * The tab on screen, readable from inside a `load` that was created for a
-   * different one.
+   * The tab and the environment on screen, readable from inside a request that
+   * was started over different ones.
    *
    * An action's refresh runs the `load` of the render it was started from,
    * which is bound to the tab that was open then. After a switch that read
@@ -289,9 +289,9 @@ function Panel(): ReactElement {
    * under the new tab's heading — "No containers" for a table that had
    * plenty.
    */
-  const activeTabRef = useRef(activeTab);
+  const onScreen = useRef({ tab: activeTab, environment });
   useEffect(() => {
-    activeTabRef.current = activeTab;
+    onScreen.current = { tab: activeTab, environment };
   });
 
   /**
@@ -443,16 +443,24 @@ function Panel(): ReactElement {
     // Someone else has switched it. What is on screen, and whatever is open over
     // it, belongs to an environment the plugin no longer works against.
     const theirs = answer?.environment;
-    if (theirs === undefined || typeof environment !== 'number' || theirs === environment) return;
+    const ours = onScreen.current.environment;
+    if (theirs === undefined || typeof ours !== 'number' || theirs === ours) return;
     leave();
     const moved = epoch.current;
     setEnvironment(theirs);
     await loadEnvironments(undefined, () => moved === epoch.current).catch(() => undefined);
-  }, [environment, instance, leave, loadEnvironments]);
+    // Said, because it took with it whatever was open: a shell, or a file half
+    // edited, that nobody here asked to close.
+    if (moved === epoch.current) {
+      setEnvironmentWarning(
+        'The environment was switched from somewhere else, so anything open here was closed',
+      );
+    }
+  }, [instance, leave, loadEnvironments]);
 
   const load = useCallback(async (): Promise<boolean> => {
     // The tab as it is now, not as it was when this callback was created.
-    const target = activeTabRef.current;
+    const target = onScreen.current.tab;
     inFlight.current?.abort();
     const controller = new AbortController();
     inFlight.current = controller;
@@ -652,13 +660,13 @@ function Panel(): ReactElement {
    * is decided once.
    */
   const run = useCallback(
-    async ({ key, send, done, from, stays, usage: counts }: Operation): Promise<void> => {
+    async ({ change, key, done, from, stays, usage: counts }: Operation): Promise<void> => {
       const began = epoch.current;
       startBusy(key);
       setResult(undefined);
       let outcome: Outcome;
       try {
-        const body = await send();
+        const body = await apiChange(change, instance);
         // The facade says here what a success did not do: a prune this Portainer
         // ignores, a schedule it keeps elsewhere.
         const warning = (body as { warning?: unknown } | undefined)?.warning;
@@ -690,20 +698,19 @@ function Panel(): ReactElement {
       }
       if (began === epoch.current) endBusy(key);
     },
-    [endBusy, load, loadControl, loadUsage, startBusy],
+    [endBusy, instance, load, loadControl, loadUsage, startBusy],
   );
 
   const runContainer = useCallback(
     ({ container, action }: ConfirmRequest, options: RemoveOptions, from?: OpenDialog): void => {
-      const { method, path } = actionRequest(container.Id, action, options);
       void run({
+        change: actionRequest(container.Id, action, options),
         key: container.Id,
-        send: () => apiSend(method, path, instance),
         done: () => `${actionLabel(action)} ${containerName(container.Names)}: done`,
         from,
       });
     },
-    [instance, run],
+    [run],
   );
 
   const requestAction = useCallback(
@@ -720,16 +727,16 @@ function Panel(): ReactElement {
       // Spelled out rather than derived: "start" + "ped" is not a word.
       const done = { start: 'started', stop: 'stopped', redeploy: 'redeployed', delete: 'deleted' };
       void run({
-        key: stackKey(stack.Id),
-        send: () =>
+        change:
           action === 'delete'
-            ? apiSend('DELETE', `/stacks/${stack.Id}`, instance)
-            : apiSend('POST', `/stacks/${stack.Id}/${action}`, instance),
+            ? { method: 'DELETE', path: `/stacks/${stack.Id}` }
+            : { method: 'POST', path: `/stacks/${stack.Id}/${action}` },
+        key: stackKey(stack.Id),
         done: () => `${stack.Name}: ${done[action]}`,
         from,
       });
     },
-    [instance, run],
+    [run],
   );
 
   const requestStackAction = useCallback(
@@ -905,10 +912,9 @@ function Panel(): ReactElement {
             onDeploy={({ name, ...deployment }) =>
               void run({
                 key,
-                send: () =>
-                  existing
-                    ? apiSend('PUT', `/stacks/${existing.Id}`, instance, undefined, deployment)
-                    : apiSend('POST', '/stacks', instance, undefined, { name, ...deployment }),
+                change: existing
+                  ? { method: 'PUT', path: `/stacks/${existing.Id}`, body: deployment }
+                  : { method: 'POST', path: '/stacks', body: { name, ...deployment } },
                 done: () => `${existing?.Name ?? name}: ${existing ? 'deployed' : 'created'}`,
                 from: dialog,
                 // It holds the file the operator wrote: closing it would throw
@@ -935,8 +941,7 @@ function Panel(): ReactElement {
             onConfirm={(settings) =>
               void run({
                 key,
-                send: () =>
-                  apiSend('PUT', `/stacks/${stack.Id}/autoupdate`, instance, undefined, settings),
+                change: { method: 'PUT', path: `/stacks/${stack.Id}/autoupdate`, body: settings },
                 done: () =>
                   settings.interval !== undefined || settings.webhook === true
                     ? `${stack.Name}: auto-update saved`
@@ -963,10 +968,9 @@ function Panel(): ReactElement {
               // row that was pressed, where a tag is a pointer that another tag
               // may share. Docker refuses an id carrying several, which the
               // dialog says.
-              const { method, path } = imageRequest('remove', image.Id);
               void run({
+                change: imageRequest('remove', image.Id),
                 key: image.Id,
-                send: () => apiSend(method, path, instance),
                 done: () => `${image.RepoTags?.[0] ?? shortId(image.Id)}: deleted`,
                 from: dialog,
                 usage: true,
@@ -985,7 +989,7 @@ function Panel(): ReactElement {
             onConfirm={(request) =>
               void run({
                 key: PULL,
-                send: () => apiSend('POST', '/images/pull', instance, undefined, request),
+                change: { method: 'POST', path: '/images/pull', body: request },
                 done: (body) => {
                   const { status } = (body ?? {}) as { status?: unknown };
                   return `${request.reference}: ${typeof status === 'string' && status ? status : 'fetched'}`;
@@ -1007,10 +1011,9 @@ function Panel(): ReactElement {
             busy={busyIds.has(PRUNE)}
             onCancel={close}
             onConfirm={(options) => {
-              const { method, path } = imageRequest('prune', options);
               void run({
+                change: imageRequest('prune', options),
                 key: PRUNE,
-                send: () => apiSend(method, path, instance),
                 done: pruned,
                 from: dialog,
                 usage: true,

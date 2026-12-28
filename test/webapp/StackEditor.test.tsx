@@ -561,12 +561,18 @@ describe('StackEditor', () => {
     });
   });
 
-  it('closes on Escape, but not while a deploy is in flight', async () => {
+  it('can be left while a deploy is in flight, after asking', async () => {
+    // A link that drops without saying so leaves the deploy hanging for minutes,
+    // and with no way out the panel behind the editor is out of reach as well.
     const user = userEvent.setup();
     const { onClose } = renderEditor({ busy: true });
+    await screen.findByLabelText('Variable 1 name');
+    await user.type(screen.getByLabelText('Compose file'), '  web:\n');
 
     await user.keyboard('{Escape}');
-    // Closing would not stop the deploy; it would only hide it.
-    expect(onClose).not.toHaveBeenCalled();
+    expect(screen.getByRole('alert')).toHaveTextContent('Close while it is deploying?');
+    await user.click(screen.getByRole('button', { name: 'Discard' }));
+
+    expect(onClose).toHaveBeenCalled();
   });
 });

@@ -1,4 +1,4 @@
-import { ApiError, apiGet, apiSend } from '../../src/webapp/api';
+import { ApiError, apiChange, apiGet, apiSend } from '../../src/webapp/api';
 import { asResponse, createFetchMock } from './mocks';
 
 describe('apiGet', () => {
@@ -179,7 +179,7 @@ describe('apiSend', () => {
         return new Promise<Response>((resolve) => (answer = resolve));
       });
 
-      const pending = apiSend('PUT', '/stacks/3', 'boat', undefined, {});
+      const pending = apiChange({ method: 'PUT', path: '/stacks/3', body: {} }, 'boat');
       await jest.advanceTimersByTimeAsync(10 * 60_000);
       answer(asResponse({ ok: true, status: 200, json: () => Promise.resolve({ ok: true }) }));
 
@@ -189,7 +189,7 @@ describe('apiSend', () => {
     }
   });
 
-  it('gives up on a read that never answers, rather than loading forever', async () => {
+  it('gives up on anything else that never answers, rather than waiting forever', async () => {
     jest.useFakeTimers();
     try {
       fetchMock.mockImplementation((_url: string, init?: RequestInit) => {

@@ -5,7 +5,10 @@
 
 const TOKEN_PATTERNS: readonly RegExp[] = [
   /ptr_[A-Za-z0-9+/=_-]+/g,
-  /\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_.+/=-]*/g,
+  // The first part is bounded, as the scheme below is: they are what is retried
+  // from every word of a long run that turns out not to be one, and a container
+  // decides what is in its log.
+  /\beyJ[A-Za-z0-9_-]{1,2048}\.[A-Za-z0-9_-]+\.[A-Za-z0-9_.+/=-]*/g,
   // Credentials embedded in a URL — `https://user:secret@host` — which a
   // transport failure would otherwise quote back at the operator in its hint,
   // and a git repository address for a stack carries as often as not. The
@@ -14,7 +17,7 @@ const TOKEN_PATTERNS: readonly RegExp[] = [
   // the secret rather than half of it. The user is optional too, because that
   // is how redis is addressed, and the password runs to the last `@`: a literal
   // one inside it is accepted by browsers and by Go alike.
-  /(\b[a-z][a-z0-9+.-]*:\/\/)([^/@\s:]*)(?::([^/\s]+))?@/gi,
+  /(\b[a-z][a-z0-9+.-]{0,30}:\/\/)([^/@\s:]*)(?::([^/\s]+))?@/gi,
 ];
 
 /** What stands in for a secret. Never a value to be sent anywhere. */

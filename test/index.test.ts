@@ -179,6 +179,13 @@ describe('plugin lifecycle', () => {
     await settled();
     expect(pluginErrors.at(-1)).toContain('No Portainer instance reachable');
 
+    // Tried again on every poll, and said once.
+    for (let poll = 0; poll < 3; poll += 1) {
+      tick?.();
+      await settled();
+    }
+    expect(pluginErrors).toHaveLength(1);
+
     healthy = true;
     tick?.();
     await settled();

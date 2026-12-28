@@ -385,8 +385,8 @@ export function normalizeConfig(raw: RawConfig | undefined): PluginConfig {
   // says, whether or not it could be used. Taken from the rows that survived, an
   // entry for a broken first instance moved to the second, and opened to a PUT a
   // container on a server nobody had listed.
-  const firstEnabled =
-    rawInstances.find((entry) => entry?.enabled !== false)?.name?.trim() || instances[0]!.name;
+  const first = rawInstances.findIndex((entry) => entry?.enabled !== false);
+  const firstEnabled = rowName(rawInstances[first], first);
 
   // An allowlist, not a watch. Every entry is kept, whatever it names: an
   // allowlist is only consulted while it has entries, so removing one —
@@ -452,6 +452,11 @@ export function normalizeConfig(raw: RawConfig | undefined): PluginConfig {
   };
 }
 
+/** What to call a row, one with no name included. That is not a name one can have. */
+function rowName(entry: RawInstance | undefined, index: number): string {
+  return entry?.name?.trim() || `instance ${index + 1}`;
+}
+
 /**
  * The instances that can actually be used, and what was wrong with the rest.
  *
@@ -489,11 +494,11 @@ function normalizeInstances(rawInstances: RawInstance[]): {
       // this file and must not be turned into a message about configuration.
       if (!(cause instanceof ConfigError)) throw cause;
       problems.push(cause.message);
-      const name = (entry?.name ?? '').trim();
+      const name = rowName(entry, index);
       // A duplicate row is dropped, but its name is not: the row that was
       // kept still answers to it, and marking the name as dropped would have
       // every watch and allowlist entry for the working instance thrown out.
-      if (name && !(cause instanceof DuplicateInstanceError)) dropped.add(name.toLowerCase());
+      if (!(cause instanceof DuplicateInstanceError)) dropped.add(name.toLowerCase());
     }
   });
 

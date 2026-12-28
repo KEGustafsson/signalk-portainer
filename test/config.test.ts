@@ -351,6 +351,20 @@ describe('normalizeConfig', () => {
     expect(config.problems.join('; ')).toContain('watches instance "boat"');
   });
 
+  it('nor when the first has not even been given a name', () => {
+    const config = normalizeConfig({
+      instances: [
+        { name: '', url: '' },
+        { name: 'shore', url: 'https://shore.test:9443', apiKey: 'ptr_shore' },
+      ],
+      control: { putContainers: [{ container: 'db' }], watchdog: [{ container: 'influx' }] },
+    });
+
+    expect(config.control.putContainers).toEqual([{ instance: 'instance 1', container: 'db' }]);
+    expect(config.control.watchdog).toEqual([]);
+    expect(config.problems).toHaveLength(3);
+  });
+
   it('attaches watchdog entries to the first enabled instance by default', () => {
     const raw: RawConfig = {
       instances: [

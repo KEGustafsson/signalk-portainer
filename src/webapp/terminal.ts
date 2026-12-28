@@ -31,11 +31,13 @@ export interface Terminal {
  * Whether this key leaves the terminal rather than going to the shell.
  *
  * Ctrl+], as telnet and `docker attach` have it, or Ctrl and the key in that
- * place on a layout that has no `]` of its own. Not with Alt: on Windows AltGr is
- * Ctrl and Alt together, and AltGr+9 is how a Nordic keyboard types a `]`.
+ * place on a layout that has no `]` of its own — unless that is `+`, which with
+ * Ctrl is how the page is zoomed. Not with Alt: on Windows AltGr is Ctrl and Alt
+ * together, and AltGr+9 is how a Nordic keyboard types a `]`.
  */
 export function isBreakOut(event: KeyboardEvent): boolean {
-  return event.ctrlKey && !event.altKey && (event.key === ']' || event.code === 'BracketRight');
+  if (!event.ctrlKey || event.altKey) return false;
+  return event.key === ']' || (event.code === 'BracketRight' && event.key !== '+');
 }
 
 export type TerminalFactory = (host: HTMLElement) => Promise<Terminal>;
