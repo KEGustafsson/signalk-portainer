@@ -111,10 +111,6 @@ export class InstanceRegistry {
     }
   }
 
-  invalidate(): void {
-    for (const client of this.clients.values()) client.invalidate();
-  }
-
   close(): void {
     for (const client of this.clients.values()) client.close();
     this.clients.clear();

@@ -17,7 +17,7 @@ import { MASK, redactValue, Verbatim } from './redact';
 import { LineSplitter, toLines, type LogFrame } from './logframes';
 import { InstanceRegistry, UnknownInstanceError } from './registry';
 import { isSelfContainer, type SelfContainer } from './self';
-import { stackHoldsSelf, stackOfContainer } from './stackguard';
+import { stackHoldsSelf } from './stackguard';
 import { StreamLimiter, StreamLimitError } from './streamlimit';
 import type { ConsoleSessions } from './consolesessions';
 import { ExecTicketError, type ExecTickets } from './exectickets';
@@ -354,7 +354,7 @@ export function registerRoutes(router: Router, deps: FacadeDeps): FacadeHandle {
       // `environmentOrNone` rather than `environment`: this route is what the
       // picker reads, and refusing to list the choices because no choice has
       // been made yet would leave the operator no way to make one.
-      const environments = await client.listEnvironments({ excludeSnapshots: true });
+      const environments = await client.listEnvironments();
       // A saved choice that no longer exists — the environment was removed
       // and recreated under a new id — must not refuse this route: it is
       // the one route that lets the operator choose again, and the config
@@ -391,8 +391,8 @@ export function registerRoutes(router: Router, deps: FacadeDeps): FacadeHandle {
   router.get(
     '/api/capabilities',
     withClient(deps, async (_req, client) => ({
-      // The panel is the one caller that can show an update banner, so it is
-      // the one caller that pays for the check.
+      // The one route that says whether Portainer has an update waiting, so the
+      // one that pays for the check.
       capabilities: await client.capabilitiesWithUpdate(),
     })),
   );
@@ -537,7 +537,7 @@ export function registerRoutes(router: Router, deps: FacadeDeps): FacadeHandle {
 
       // Checked before it is stored, so a typo cannot persist a selection that
       // points at nothing and break the panel on the next restart.
-      const environments = await client.listEnvironments({ excludeSnapshots: true });
+      const environments = await client.listEnvironments();
       const match = environments.find((environment) => environment.Id === id);
       if (!match) {
         throw new PortainerError({
@@ -1068,26 +1068,7 @@ export function registerRoutes(router: Router, deps: FacadeDeps): FacadeHandle {
       // self-protection just inspected.
       const target = canonical ?? id;
 
-      switch (action) {
-        case 'start':
-          await client.docker.startContainer(target);
-          break;
-        case 'stop':
-          await client.docker.stopContainer(target);
-          break;
-        case 'restart':
-          await client.docker.restartContainer(target);
-          break;
-        case 'kill':
-          await client.docker.killContainer(target);
-          break;
-        case 'pause':
-          await client.docker.pauseContainer(target);
-          break;
-        case 'unpause':
-          await client.docker.unpauseContainer(target);
-          break;
-      }
+      await client.docker[`${action}Container`](target);
 
       audit(deps, req, action, id, canonical);
       return { id, action, ok: true };
@@ -1864,10 +1845,7 @@ async function requireStackNameNotSelf(
   if (!self.identified) return;
 
   const containers = await client.docker.listContainers(true);
-  const mine = containers.find((container) => isSelfContainer(self, container.Id));
-  const owner = mine ? stackOfContainer(mine) : undefined;
-  if (!owner) return;
-  if (owner.trim().toLowerCase() !== name.trim().toLowerCase()) return;
+  if (!stackHoldsSelf(name, self, containers)) return;
 
   throw new PolicyError(
     `Refusing to create a stack named ${name}, which is the compose project the container running Signal K belongs to`,
@@ -1899,7 +1877,7 @@ async function requireStackNotSelf(
   if (!stack) return;
 
   const containers = await client.docker.listContainers(true);
-  if (stackHoldsSelf(stack.Name, self.id ?? self.shortId, containers)) {
+  if (stackHoldsSelf(stack.Name, self, containers)) {
     throw new PolicyError(
       `Refusing to ${action} stack ${stack.Name}, which contains the container running Signal K`,
       'this would stop the plugin issuing the request; enable "Allow managing the Signal K container itself" if you really mean to',

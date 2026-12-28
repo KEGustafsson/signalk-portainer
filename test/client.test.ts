@@ -306,7 +306,7 @@ describe('PortainerClient environment resolution', () => {
     client.selectEnvironment(4);
 
     await expect(client.environmentId()).resolves.toBe(4);
-    expect(client.selection).toEqual({ id: 4 });
+    expect(client.describeSelf().environment).toEqual({ id: 4 });
   });
 
   it('drops what it cached for the environment it was pointed away from', async () => {
@@ -590,24 +590,6 @@ describe('PortainerClient TLS and lifecycle', () => {
       restoreGlobalDispatcher();
       close.mockRestore();
     }
-  });
-
-  it('drops cached reads on invalidate', async () => {
-    const agent = createMockAgent();
-    agent
-      .get(BASE_URL)
-      .intercept({ path: '/api/endpoints?excludeSnapshots=true', method: 'GET' })
-      .reply(200, [fixtures.localEnvironment])
-      .times(2);
-
-    const client = createClient(agent);
-    await client.environmentId();
-    client.invalidate();
-    await client.environmentId();
-
-    expect(agent.pendingInterceptors()).toHaveLength(0);
-    await agent.close();
-    restoreGlobalDispatcher();
   });
 
   it('rejects an auth response that carries no jwt', async () => {

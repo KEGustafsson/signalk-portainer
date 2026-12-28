@@ -38,14 +38,14 @@ const plugin = (app: SignalKApp): SignalKPlugin => {
   let events: ContainerEvents | undefined;
   /** Containers seen on the last poll, keyed by "<instance>/<key>", for PUT. */
   let seen = new Map<string, KeyedContainer>();
+  // The router is registered once, for the life of the server. This is how a
+  // stop() reaches what it left running.
+  let facade: FacadeHandle | undefined;
   /**
    * Console authorisations, and the socket endpoint that redeems them. Both
    * absent when the server is too old to let a plugin serve a WebSocket, and
    * the console is then not offered rather than half-offered.
    */
-  // The router is registered once, for the life of the server. This is how a
-  // stop() reaches what it left running.
-  let facade: FacadeHandle | undefined;
   let tickets: ExecTickets | undefined;
   let sessions: ConsoleSessions | undefined;
   let consoleServer: ConsoleServer | undefined;

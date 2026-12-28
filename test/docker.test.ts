@@ -91,25 +91,25 @@ describe('PortainerClient docker read surface', () => {
     expectAllConsumed(agent);
   });
 
-  it('waits out the grace period it asked Docker for', async () => {
+  it('waits out the grace period of the container it stops', async () => {
     // Docker holds the request open for the whole grace period before it
-    // SIGKILLs, so a 30s stop bounded by the 10s read budget aborts a call
+    // SIGKILLs, so a stop bounded by the 10s read budget aborts a call
     // that was going to succeed — and Docker stops the container anyway,
     // leaving the operator with an error and a stopped container.
     withEnvironment();
     agent
       .get(BASE_URL)
-      .intercept({ path: '/api/endpoints/1/docker/containers/abc/stop?t=30', method: 'POST' })
+      .intercept({ path: '/api/endpoints/1/docker/containers/abc/stop', method: 'POST' })
       .reply(204, '')
       .delay(150);
 
     const client = createClient(agent, { timeoutMs: 50 });
 
-    await expect(client.docker.stopContainer('abc', 30)).resolves.toBeUndefined();
+    await expect(client.docker.stopContainer('abc')).resolves.toBeUndefined();
   });
 
-  it('holds a call that asked for no grace period to the read budget', async () => {
-    // The budget is widened for the wait the caller asked for, not for
+  it('holds a call that waits for no container to the read budget', async () => {
+    // The budget is widened for the wait a stop has to make, not for
     // everything: a start that hangs must still give up.
     withEnvironment();
     agent
