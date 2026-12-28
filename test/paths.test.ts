@@ -96,6 +96,66 @@ describe('containerKey', () => {
   });
 });
 
+describe('a service with more containers than it is running', () => {
+  const compose = (overrides: Partial<DockerContainer>, labels: Record<string, string> = {}) =>
+    container({
+      Labels: {
+        'com.docker.compose.project': 'boat',
+        'com.docker.compose.service': 'ais',
+        ...labels,
+      },
+      ...overrides,
+    });
+  const task = (Id: string, State: string) =>
+    container({ Id, State, Labels: { 'com.docker.swarm.service.name': 'boat_ais' } });
+
+  it('is not moved off its path by a one-off `compose run`', () => {
+    const keys = assignKeys([
+      compose({ Id: 'aaaa1111bbbb2222' }),
+      compose(
+        { Id: 'cccc3333dddd4444', Names: ['/boat-ais-run-1'] },
+        { 'com.docker.compose.oneoff': 'True' },
+      ),
+    ]);
+
+    expect(keys.get('aaaa1111bbbb2222')?.key).toBe('boat_ais');
+    expect(keys.get('cccc3333dddd4444')?.key).toBe('boat_ais_run_1');
+  });
+
+  it('keeps its path while its replacement waits to take over', () => {
+    const keys = assignKeys([
+      compose({ Id: 'aaaa1111bbbb2222' }),
+      compose({ Id: 'cccc3333dddd4444', State: 'created' }),
+    ]);
+
+    expect(keys.get('aaaa1111bbbb2222')?.key).toBe('boat_ais');
+    expect(keys.has('cccc3333dddd4444')).toBe(false);
+  });
+
+  it('answers for a container that is only created when there is no other', () => {
+    const keys = assignKeys([compose({ Id: 'cccc3333dddd4444', State: 'created' })]);
+    expect(keys.get('cccc3333dddd4444')?.key).toBe('boat_ais');
+  });
+
+  it('is not moved by the retired tasks Swarm keeps', () => {
+    const keys = assignKeys([
+      task('aaaa1111bbbb2222', 'exited'),
+      task('cccc3333dddd4444', 'running'),
+    ]);
+
+    expect(keys.get('cccc3333dddd4444')?.key).toBe('boat_ais');
+    expect(keys.has('aaaa1111bbbb2222')).toBe(false);
+  });
+
+  it('still tells replicas apart', () => {
+    const keys = assignKeys([
+      compose({ Id: 'aaaa1111bbbb2222' }),
+      compose({ Id: 'cccc3333dddd4444' }),
+    ]);
+    expect(new Set([...keys.values()].map((entry) => entry.key)).size).toBe(2);
+  });
+});
+
 describe('assignKeys', () => {
   it('keeps a unique key unqualified', () => {
     const keys = assignKeys([container({ Id: 'aaaa1111bbbb2222', Names: ['/influx'] })]);

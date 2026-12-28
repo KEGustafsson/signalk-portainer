@@ -367,7 +367,7 @@ describe('facade read routes', () => {
   it('serves a stack file for a stack in this environment', async () => {
     withEnvironment();
     boat().intercept({ path: '/api/stacks', method: 'GET' }).reply(200, fixtures.stacks);
-    boat().intercept({ path: '/api/stacks/3', method: 'GET' }).reply(200, fixtures.stacks[0]!);
+    boat().intercept({ path: '/api/stacks/3', method: 'GET' }).reply(200, fixtures.stacks[0]);
     boat()
       .intercept({ path: '/api/stacks/3/file', method: 'GET' })
       .reply(200, { StackFileContent: 'services: {}' });

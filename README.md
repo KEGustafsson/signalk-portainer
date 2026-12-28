@@ -398,6 +398,11 @@ compose up` recreating a container does not move its paths and take every
 dashboard gauge with it. Two containers that would normalise to the same key get
 the short id appended.
 
+A service keeps its path while it is being replaced. The container compose has
+created but not started yet, and the finished tasks Swarm keeps around, carry the
+same labels as the one that is running; they get no path of their own while it
+is. A one-off started with `docker compose run` goes by its own name.
+
 A container that disappears has its paths published once as `null` and then
 dropped, so a dashboard clears instead of showing a gauge for something that no
 longer exists. Stopping the plugin clears them the same way. An unreachable

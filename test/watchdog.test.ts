@@ -403,8 +403,42 @@ describe('Watchdog', () => {
     });
   });
 
-  it('reports whether anything is being watched', () => {
-    expect(new Watchdog('system.docker', []).idle).toBe(true);
-    expect(watching().idle).toBe(false);
+  describe('a read an event asked for, between polls', () => {
+    const waiting = () => up([container({ State: 'created', Status: 'Created' })]);
+
+    it('does not spend the grace a passing state is given', () => {
+      // Any container's event reads the whole instance, so while compose brings
+      // a stack up these arrive half a second apart. Two of them used to count
+      // as two polls, and sounded an alarm for a container on its way up.
+      const watchdog = watching();
+      watchdog.evaluate('boat', up());
+      watchdog.evaluate('boat', waiting(), true);
+      expect(watchdog.evaluate('boat', waiting(), true)).toEqual([]);
+      expect(watchdog.evaluate('boat', waiting())).toEqual([]);
+
+      // It is a grace, not an exemption.
+      expect(watchdog.evaluate('boat', waiting())[0]?.value.state).toBe('alarm');
+    });
+
+    it('still alarms at once for a container that is not on its way anywhere', () => {
+      const watchdog = watching();
+      watchdog.evaluate('boat', up());
+
+      const raised = watchdog.evaluate('boat', up([container({ State: 'exited' })]), true);
+
+      expect(raised[0]?.value.state).toBe('alarm');
+    });
+  });
+
+  it('raises one alarm for a container watched by name and by id', () => {
+    const watchdog = new Watchdog('system.docker', [
+      { instance: 'boat', container: 'ais-logger' },
+      { instance: 'boat', container: 'c1f0e2a3' },
+    ]);
+    const exited = up([container({ State: 'exited' })]);
+    watchdog.evaluate('boat', up());
+
+    expect(watchdog.evaluate('boat', exited)).toHaveLength(1);
+    expect(watchdog.evaluate('boat', exited)).toEqual([]);
   });
 });

@@ -56,7 +56,7 @@ const WATCHED_ACTIONS: ReadonlySet<string> = new Set([
  */
 const SETTLE_MS = 400;
 
-/** First reconnect delay, doubled per failure up to the ceiling. */
+/** Doubled per failure up to the ceiling, so the first wait is twice this. */
 const RECONNECT_MS = 2_000;
 const RECONNECT_CEILING_MS = 60_000;
 
@@ -118,12 +118,27 @@ export class ContainerEvents {
    */
   stop(): void {
     this.stopped = true;
-    for (const subscription of this.subscriptions.values()) {
-      if (subscription.settle) clearTimeout(subscription.settle);
-      if (subscription.retry) clearTimeout(subscription.retry);
-      subscription.controller.abort();
-    }
-    this.subscriptions.clear();
+    for (const name of this.following) this.drop(name);
+  }
+
+  /**
+   * Opens one instance's stream afresh. The stream is bound to the environment
+   * it was opened on, so after a switch the old one would go on reporting a
+   * Docker host nobody is watching, for as long as that connection lasts.
+   */
+  restart(name: string): void {
+    if (this.stopped || !this.subscriptions.has(name)) return;
+    this.drop(name);
+    void this.follow(name);
+  }
+
+  private drop(name: string): void {
+    const subscription = this.subscriptions.get(name);
+    if (!subscription) return;
+    this.subscriptions.delete(name);
+    clearTimeout(subscription.settle);
+    clearTimeout(subscription.retry);
+    subscription.controller.abort();
   }
 
   /** Which instances currently hold a stream. Exposed for tests and status. */

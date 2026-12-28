@@ -169,6 +169,10 @@ const plugin = (app: SignalKApp): SignalKPlugin => {
         setStatus(`Connected: ${detail}`);
         return;
       }
+      // The poll and this probe can disagree: a list was read, `docker/info` was
+      // not. Forgetting what the poll last said has the next one speak again,
+      // or this error would outlive its cause until the next real outage.
+      lastHealth = undefined;
       const failed = health.filter((instance) => !instance.reachable);
       const detail = failed.map((i) => `${i.name}: ${i.error ?? 'unreachable'}`).join('; ');
       if (up.length === 0) setError(`No Portainer instance reachable — ${detail}`);
@@ -185,6 +189,11 @@ const plugin = (app: SignalKApp): SignalKPlugin => {
    * themselves. Only that one field is touched.
    */
   const saveEnvironment = async (instance: string, environmentId: number): Promise<void> => {
+    // Before anything that can fail: the choice is live whether or not it can be
+    // saved, and what watches the instance has to follow it now, not when its
+    // old event stream happens to drop.
+    events?.restart(instance);
+    void poller?.refresh(instance);
     if (typeof app.savePluginOptions !== 'function') {
       throw new Error('this Signal K server cannot save plugin options');
     }
@@ -359,12 +368,16 @@ const plugin = (app: SignalKApp): SignalKPlugin => {
             level: config.telemetry.level === 'off' ? 'health' : config.telemetry.level,
             watchdog,
             publishNotifications,
-            onKeys: (instance, keys, containers) => {
+            onKeys: (instance, containers) => {
               // Replaced, not merged: a container that has gone must stop
               // resolving, or a PUT to its path reaches Docker and fails as a
               // gateway error instead of saying plainly that it is not there.
               seen = replaceKnownContainers(seen, instance, containers);
-              puts?.register(instance, keys, prefix);
+              puts?.register(
+                instance,
+                containers.map((container) => container.key),
+                prefix,
+              );
             },
             onHealth: reportPolledHealth,
           });

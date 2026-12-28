@@ -214,7 +214,8 @@ export interface StackFromRepository {
  */
 export interface DockerApi {
   info(): Promise<DockerInfo>;
-  listContainers(all?: boolean): Promise<DockerContainer[]>;
+  /** `fresh` asks Docker again rather than answering from a recent read. */
+  listContainers(all?: boolean, fresh?: boolean): Promise<DockerContainer[]>;
   inspectContainer(id: string): Promise<DockerContainerInspect>;
   listImages(): Promise<DockerImage[]>;
   listVolumes(): Promise<DockerVolume[]>;
@@ -736,12 +737,15 @@ export class PortainerClient {
     return {
       info: () => this.dockerInfo(),
 
-      listContainers: (all = false) =>
-        proxied<DockerContainer[]>(
+      listContainers: (all = false, fresh = false) => {
+        const key = `containers:${all}`;
+        if (fresh) this.cache.invalidate(key);
+        return proxied<DockerContainer[]>(
           `/containers/json${all ? '?all=true' : ''}`,
-          `containers:${all}`,
+          key,
           TTL.containers,
-        ),
+        );
+      },
 
       // Deliberately uncached: an inspect is requested when someone opens a
       // container, and a stale answer there is worse than an extra call.

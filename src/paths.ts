@@ -11,6 +11,7 @@ import type { DockerContainer } from './types';
 
 const COMPOSE_PROJECT = 'com.docker.compose.project';
 const COMPOSE_SERVICE = 'com.docker.compose.service';
+const COMPOSE_ONE_OFF = 'com.docker.compose.oneoff';
 const SWARM_NAMESPACE = 'com.docker.stack.namespace';
 const SWARM_SERVICE = 'com.docker.swarm.service.name';
 
@@ -45,6 +46,11 @@ function segmentOf(value: string): { segment: string; usable: boolean } {
   return cleaned ? { segment: cleaned, usable: true } : { segment: UNKNOWN_SEGMENT, usable: false };
 }
 
+/** The name `docker ps` shows, without the slash the API puts before it. */
+export function nameOf(container: DockerContainer): string | undefined {
+  return container.Names?.[0]?.replace(/^\//, '');
+}
+
 /** Where a container's key came from, for diagnostics and for the tests. */
 export type KeySource = 'compose' | 'swarm' | 'name' | 'id';
 
@@ -66,7 +72,9 @@ export function containerKey(container: DockerContainer): ContainerKey {
 
   const project = labels[COMPOSE_PROJECT]?.trim();
   const service = labels[COMPOSE_SERVICE]?.trim();
-  if (project && service) {
+  // `docker compose run` labels its throwaway container as the service it was
+  // started from, which it is not: it goes by its own name.
+  if (project && service && labels[COMPOSE_ONE_OFF]?.toLowerCase() !== 'true') {
     return { key: `${normalizeSegment(project)}_${normalizeSegment(service)}`, source: 'compose' };
   }
 
@@ -80,13 +88,28 @@ export function containerKey(container: DockerContainer): ContainerKey {
     return { key: `${normalizeSegment(namespace)}_${normalizeSegment(service)}`, source: 'swarm' };
   }
 
-  const name = container.Names?.[0]?.replace(/^\//, '').trim();
+  const name = nameOf(container)?.trim();
   if (name) {
     const normalized = segmentOf(name);
     if (normalized.usable) return { key: normalized.segment, source: 'name' };
   }
 
   return { key: normalizeSegment(container.Id.slice(0, 12)), source: 'id' };
+}
+
+/**
+ * Whether a container speaks for the service it is labelled with.
+ *
+ * A service's labels outnumber the service. While compose recreates one, the
+ * replacement waits in `created` beside the container it will replace; and Swarm
+ * keeps every task it has retired, exited, under the same name. Counted as rivals
+ * for the key, either would move a running service off its own path, and a watch
+ * on it would report a container that does not exist.
+ */
+function isCurrent(container: DockerContainer, source: KeySource): boolean {
+  if (source === 'compose') return container.State !== 'created';
+  if (source === 'swarm') return container.State === 'running';
+  return true;
 }
 
 /**
@@ -97,6 +120,9 @@ export function containerKey(container: DockerContainer): ContainerKey {
  *
  * Sorted by container id first, so the same set of containers always produces
  * the same assignment regardless of the order Docker listed them in.
+ *
+ * A container that is only standing in line behind its service's current one is
+ * left out of the answer: it has no path of its own.
  */
 export function assignKeys(containers: DockerContainer[]): Map<string, ContainerKey> {
   const byKey = new Map<string, DockerContainer[]>();
@@ -107,6 +133,11 @@ export function assignKeys(containers: DockerContainer[]): Map<string, Container
     const bucket = byKey.get(key);
     if (bucket) bucket.push(container);
     else byKey.set(key, [container]);
+  }
+
+  for (const [key, bucket] of byKey) {
+    const current = bucket.filter((entry) => isCurrent(entry, containerKey(entry).source));
+    if (current.length > 0) byKey.set(key, current);
   }
 
   // Every unshared key is claimed before any disambiguated one is built, so a
@@ -179,11 +210,7 @@ export function matchesContainerRef(
   key: string,
   wanted: string,
 ): boolean {
-  return matchesContainerIdentity(
-    { id: container.Id, name: container.Names?.[0]?.replace(/^\//, '') },
-    key,
-    wanted,
-  );
+  return matchesContainerIdentity({ id: container.Id, name: nameOf(container) }, key, wanted);
 }
 
 /**
@@ -214,4 +241,4 @@ export function matchesContainerIdentity(
  * is short enough to copy from `docker ps` and long enough not to match a
  * container the operator did not mean.
  */
-export const MIN_ID_PREFIX = 6;
+const MIN_ID_PREFIX = 6;

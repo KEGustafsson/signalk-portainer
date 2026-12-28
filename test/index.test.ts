@@ -149,6 +149,45 @@ describe('plugin lifecycle', () => {
     expect(statuses.at(-1)).toBe('Stopped');
   });
 
+  it('takes back an error once the probe that raised it succeeds', async () => {
+    // The poll tolerates a `docker/info` that fails and the health probe does
+    // not, so the poll had already said "up" and saw no change to report: the
+    // status read "not reachable" for as long as everything worked.
+    let healthy = false;
+    const pool = agent.get('https://boat.test:9443');
+    const answer = (path: string, body: object, ok = () => true) =>
+      pool
+        .intercept({ path, method: 'GET' })
+        .reply(() => ({ statusCode: ok() ? 200 : 500, data: ok() ? body : {} }))
+        .persist();
+    answer('/api/endpoints?excludeSnapshots=true', [fixtures.localEnvironment]);
+    answer('/api/endpoints/1/docker/containers/json?all=true', fixtures.containers);
+    answer('/api/system/status', fixtures.systemStatus);
+    answer('/api/endpoints/1/docker/info', fixtures.standaloneInfo, () => healthy);
+    let tick: (() => void) | undefined;
+    const interval = jest.spyOn(global, 'setInterval').mockImplementation((run) => {
+      tick = run;
+      return setTimeout(() => undefined, 0);
+    });
+    const { app, statuses, pluginErrors } = createApp();
+    const instance = plugin(app);
+    const settled = async (): Promise<void> => {
+      for (let turn = 0; turn < 20; turn += 1) await flush();
+    };
+
+    instance.start(validOptions, noopRestart);
+    await settled();
+    expect(pluginErrors.at(-1)).toContain('No Portainer instance reachable');
+
+    healthy = true;
+    tick?.();
+    await settled();
+
+    expect(statuses.at(-1)).toContain('Connected');
+    await instance.stop();
+    interval.mockRestore();
+  });
+
   it('publishes container deltas once started', async () => {
     const pool = agent.get('https://boat.test:9443');
     pool
@@ -778,6 +817,28 @@ describe('saving the environment the panel picked', () => {
     expect(harness.saved[0]).toMatchObject({
       instances: [{ name: 'boat', environmentId: 4 }],
     });
+    await instance.stop();
+  });
+
+  it('has telemetry and events follow the choice at once', async () => {
+    // Not when the interval next comes round, and not when the event stream of
+    // the environment just left happens to drop.
+    twoEnvironments(2);
+    const events = encodeURIComponent(JSON.stringify({ type: ['container'] }));
+    const pool = agent.get('https://boat.test:9443');
+    const asked: string[] = [];
+    for (const path of ['containers/json?all=true', `events?filters=${events}`]) {
+      pool.intercept({ path: `/api/endpoints/4/docker/${path}`, method: 'GET' }).reply(200, () => {
+        asked.push(path.split('?')[0]!);
+        return [];
+      });
+    }
+    const { instance, server } = startWith(createApp({ canSave: false }));
+
+    await request(server).put('/api/environment').send({ id: 4 });
+    for (let turn = 0; turn < 20; turn += 1) await flush();
+
+    expect(asked.sort()).toEqual(['containers/json', 'events']);
     await instance.stop();
   });
 

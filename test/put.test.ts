@@ -6,8 +6,8 @@ import {
   type ActionHandler,
   type ActionResult,
   type ContainerLookup,
-  type KnownContainer,
 } from '../src/put';
+import type { KeyedContainer } from '../src/poller';
 import { InstanceRegistry } from '../src/registry';
 import type { SelfContainer } from '../src/self';
 import * as fixtures from './fixtures';
@@ -446,8 +446,8 @@ describe('PutHandlers', () => {
 });
 
 describe('replaceKnownContainers', () => {
-  const known = (entries: Record<string, KnownContainer>) =>
-    new Map<string, KnownContainer>(Object.entries(entries));
+  const known = (entries: Record<string, KeyedContainer>) =>
+    new Map<string, KeyedContainer>(Object.entries(entries));
 
   it('forgets a container that is no longer there', () => {
     // Merging instead would leave the key resolving to an id that no longer

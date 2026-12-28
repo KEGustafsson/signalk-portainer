@@ -180,6 +180,24 @@ describe('DeltaPoller', () => {
       expect(agent.pendingInterceptors()).toHaveLength(0);
     });
 
+    it('asks Docker rather than the list the panel read a moment ago', async () => {
+      // The panel polls the same list under the same cache key. Answered from
+      // it, the event that a container died republished it as running, and the
+      // alarm waited out the interval the event was there to beat.
+      interceptOk('https://boat.test:9443');
+      const registry = new InstanceRegistry(config);
+      await registry.get('boat').docker.listContainers(true);
+      agent
+        .get('https://boat.test:9443')
+        .intercept({ path: '/api/endpoints/1/docker/containers/json?all=true', method: 'GET' })
+        .reply(200, [{ ...fixtures.containers[0]!, State: 'exited' }]);
+
+      await build(registry).refresh('boat');
+
+      const states = Object.entries(paths(0)).filter(([path]) => path.endsWith('.state'));
+      expect(states).toEqual([[expect.any(String), 'exited']]);
+    });
+
     it('ignores an instance that is not configured', async () => {
       await build(new InstanceRegistry(boatOnly)).refresh('shore');
 

@@ -86,24 +86,29 @@ export class Watchdog {
     private readonly entries: readonly WatchEntry[],
   ) {}
 
-  /** True when nothing is being watched, so the poller can skip the work. */
-  get idle(): boolean {
-    return this.entries.length === 0;
-  }
-
-  /**
-   * The notifications this poll changes. Only transitions are returned: an
-   * alarm that is already raised does not need raising again every 30 seconds,
-   * and Signal K keeps the last value for clients that connect later.
-   */
   /** Consecutive failed polls per instance, so a blip does not alarm. */
   private readonly misses = new Map<string, number>();
   /** Consecutive polls each watched container was seen not running. */
   private readonly downPolls = new Map<string, number>();
 
-  evaluate(instance: string, snapshot: InstanceSnapshot): Notification[] {
+  /**
+   * The notifications this read changes. Only transitions are returned: an
+   * alarm that is already raised does not need raising again every 30 seconds,
+   * and Signal K keeps the last value for clients that connect later.
+   *
+   * An `early` read is one an event asked for between polls. It sees what is
+   * wrong like any other, but does not count towards the polls something is
+   * given to resolve itself: any container's event causes one, so two of them
+   * half a second apart would spend the whole of a grace meant to be an interval.
+   */
+  evaluate(instance: string, snapshot: InstanceSnapshot, early = false): Notification[] {
     const watched = this.entries.filter((entry) => entry.instance === instance);
     const notifications: Notification[] = [];
+    const count = (tally: Map<string, number>, key: string): number => {
+      const total = (tally.get(key) ?? 0) + (early ? 0 : 1);
+      tally.set(key, total);
+      return total;
+    };
 
     const statusPath = joinPath('notifications', this.prefix, instance, 'status');
     if (!snapshot.reachable) {
@@ -116,9 +121,7 @@ export class Watchdog {
       // link fails a poll now and then; alarming on one dropped packet would
       // sound the chartplotter through the night, and an operator who is woken
       // by a false alarm learns to ignore the channel that raised it.
-      const misses = (this.misses.get(instance) ?? 0) + 1;
-      this.misses.set(instance, misses);
-      if (misses < UNREACHABLE_POLLS) return notifications;
+      if (count(this.misses, instance) < UNREACHABLE_POLLS) return notifications;
 
       this.push(
         notifications,
@@ -136,6 +139,7 @@ export class Watchdog {
     if (watched.length === 0) return notifications;
 
     const keys = assignKeys(snapshot.containers);
+    const spoken = new Set<string>();
 
     for (const entry of watched) {
       const found = snapshot.containers.find((container) =>
@@ -172,6 +176,10 @@ export class Watchdog {
         this.published.delete(previous);
       }
       this.paths.set(identity, path);
+      // Two entries can name one container, by name and by id. Both writing its
+      // path, in their own words, re-sent the alarm on every read.
+      if (spoken.has(path)) continue;
+      spoken.add(path);
 
       // Running, and not failing its own health check. Docker keeps a
       // container whose healthcheck fails in the running state — the process
@@ -187,8 +195,7 @@ export class Watchdog {
       // A state a container passes through, or an absence a recreate
       // explains, is given one more poll to resolve itself. Everything else
       // is alarmed at once.
-      const down = (this.downPolls.get(identity) ?? 0) + 1;
-      this.downPolls.set(identity, down);
+      const down = count(this.downPolls, identity);
       const transient = !found || TRANSIENT_STATES.includes(found.State);
       if (transient && down < CONTAINER_DOWN_POLLS) continue;
 

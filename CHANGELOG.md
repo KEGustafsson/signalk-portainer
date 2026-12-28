@@ -31,6 +31,22 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   `[redacted]` over every password in a URL, token and JWT the stack held. The
   editor now gets what Portainer holds, and a write that carries the mask is
   refused.
+- **An event is answered by Docker, not by a recent list.** The read it prompts
+  could be served from the list the panel had fetched up to five seconds before,
+  so a container that had just died was published as running and its alarm waited
+  out the whole interval.
+- **The watchdog no longer sounds for a container on its way up.** Every event on
+  the instance causes a read, and two of those counted as the two polls a
+  passing state is given. Only polls count now. Two watches naming one
+  container, by name and by id, no longer raise its alarm again on every read.
+- **A recreate, a one-off or a Swarm update no longer moves a service's path.**
+  Each briefly or permanently leaves a second container with the service's
+  labels, and both then lost the plain key: gauges went blank, and a watch
+  reported a running service as missing.
+- **Events and telemetry follow an environment switch at once.** The event stream
+  stayed on the environment that had been left until its connection dropped.
+- **The status line recovers when the plugin does.** An error raised by one failed
+  probe at startup stood until the next real outage.
 - **Fetching an image without a tag fetches one image.** Docker's API reads a
   missing tag as _every_ tag, so `nginx` in the Fetch image box set off a
   download of the whole repository. It now means `latest`, as it does at a
