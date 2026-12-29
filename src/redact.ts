@@ -104,13 +104,16 @@ export function redactText(input: string): string {
  * completes it for whoever reads both.
  */
 export function cutPoint(text: string, at: number): number {
-  for (const pattern of TOKEN_PATTERNS) {
-    for (const match of text.matchAll(pattern)) {
-      if (match.index >= at) break;
-      if (match.index > 0 && match.index + match[0].length > at) return match.index;
-    }
+  const secrets = TOKEN_PATTERNS.flatMap((pattern) => [...text.matchAll(pattern)]);
+  // Until nothing lies across it: one secret can hold another, a token as the
+  // password in a URL, and the start of the inner one is still inside the outer.
+  for (let cut = at; ;) {
+    const across = secrets.find(
+      ({ index, 0: secret }) => index > 0 && index < cut && index + secret.length > cut,
+    );
+    if (!across) return cut;
+    cut = across.index;
   }
-  return at;
 }
 
 /**

@@ -308,6 +308,19 @@ describe('toLines', () => {
       }
     });
 
+    it('is not cut through a secret that holds another', () => {
+      // Moved back to the token alone, the cut left the first half of the
+      // password on one side and the `@` that gives it away on the other.
+      const url = `https://deploy:hunter2ptr_${'A'.repeat(40)}tail@git.example/boat`;
+      const lines = split(`${'x '.repeat(CAP / 2 - 15)}${url}${' y'.repeat(CAP)}`);
+
+      expect(lines.join('')).toContain(url);
+      expect(lines.map(redactText).join('')).toContain(
+        'https://deploy:[redacted]@git.example/boat',
+      );
+      expect(lines.map(redactText).join('')).not.toContain('hunter2');
+    });
+
     it('is not cut through a character', () => {
       const text = `${'x'.repeat(CAP - 1)}😀${'y'.repeat(CAP)}`;
       const lines = split(text);
