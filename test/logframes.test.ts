@@ -286,53 +286,47 @@ describe('toLines', () => {
   });
 
   describe('a line too long to wait for the end of', () => {
-    const CAP = 64 * 1024;
-    /** What comes out for a line that arrives in these pieces. */
-    const split = (...pieces: string[]): string[] =>
-      toLines([...pieces, '\n'].map((text) => ({ stream: 'stdout' as const, text }))).map(
-        ({ text }) => text,
-      );
+    const LONGEST = 64 * 1024;
+    /** What a live view is sent for text that arrives in these pieces. */
+    const live = (...pieces: string[]): string[] => {
+      const splitter = new LineSplitter();
+      const frames = pieces.map((text) => ({ stream: 'stdout' as const, text }));
+      const lines = [...frames.flatMap((frame) => splitter.push(frame)), ...splitter.flush()];
+      return lines.map(({ text }) => text);
+    };
+    const words = 'word '.repeat(LONGEST / 5);
 
-    it('is not cut through a secret, whichever read brings the rest of it', () => {
+    it.each([
+      ['a token', `ptr_${'A'.repeat(40)}`],
+      ['a token as a password', `https://deploy:hunter2ptr_${'A'.repeat(40)}tail@git.example`],
+      ['a password of any length', `https://u:${'A'.repeat(20_000)}@h`],
+    ])('is never cut through %s', (_what, secret) => {
       // Each half is redacted by itself, and looks like nothing.
-      const token = `ptr_${'A'.repeat(40)}`;
-      const filler = 'x '.repeat(CAP / 2 - 1);
-      const tail = ' y'.repeat(CAP);
-      const whole = split(`${filler}${token}${tail}`);
-      const apart = split(`${filler}pt`, `r_${'A'.repeat(40)}${tail}`);
-
-      for (const lines of [whole, apart]) {
+      for (const at of [1, 12, secret.length - 1]) {
+        const lines = live(
+          `${words.slice(0, -10)} ${secret.slice(0, at)}`,
+          `${secret.slice(at)} ${words}`,
+        );
         expect(lines.length).toBeGreaterThan(1);
-        expect(lines.join('')).toBe(`${filler}${token}${tail}`);
-        expect(lines.map(redactText).join('')).not.toContain('AAAA');
+        expect(lines.join('')).toBe(`${words.slice(0, -10)} ${secret} ${words}`);
+        expect(lines.map(redactText).join('')).not.toMatch(/AAAA|hunter2/);
       }
     });
 
-    it('is not cut through a secret that holds another', () => {
-      // Moved back to the token alone, the cut left the first half of the
-      // password on one side and the `@` that gives it away on the other.
-      const url = `https://deploy:hunter2ptr_${'A'.repeat(40)}tail@git.example/boat`;
-      const lines = split(`${'x '.repeat(CAP / 2 - 15)}${url}${' y'.repeat(CAP)}`);
-
-      expect(lines.join('')).toContain(url);
-      expect(lines.map(redactText).join('')).toContain(
-        'https://deploy:[redacted]@git.example/boat',
-      );
-      expect(lines.map(redactText).join('')).not.toContain('hunter2');
+    it('is left out, with a note, when there is nowhere to cut it', () => {
+      // Its end included, which arrives later and would be half of something.
+      const lines = live('x'.repeat(LONGEST), `https://u:${'p'.repeat(LONGEST)}`, 'pp@h and more');
+      expect(lines).toEqual([
+        '[more than 65536 characters without a space, not shown]',
+        ' and more',
+      ]);
     });
 
-    it('is not cut through a character', () => {
-      const text = `${'x'.repeat(CAP - 1)}😀${'y'.repeat(CAP)}`;
-      const lines = split(text);
-      expect(lines.join('')).toBe(text);
-      // Which throws on half a character.
-      expect(() => lines.map((line) => encodeURIComponent(line))).not.toThrow();
-    });
-
-    it('still goes out when it never ends', () => {
-      const splitter = new LineSplitter();
-      const endless = { stream: 'stdout' as const, text: `ptr_${'A'.repeat(3 * CAP)}` };
-      expect(splitter.push(endless).length).toBeGreaterThan(0);
+    it('is shown whole in a log that has been read to its end', () => {
+      const line = 'x'.repeat(3 * LONGEST);
+      expect(toLines([{ stream: 'stdout', text: `${line}\n` }])).toEqual([
+        { stream: 'stdout', text: line },
+      ]);
     });
   });
 

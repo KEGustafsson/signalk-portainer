@@ -1022,7 +1022,7 @@ describe('facade log stream lifecycle', () => {
       try {
         for (let line = 0; line < lines; line += 1) {
           state.produced += 1;
-          yield { stream: 'stdout' as const, text: 'x'.repeat(16_000) };
+          yield { stream: 'stdout' as const, text: `${'x'.repeat(16_000)}\n` };
         }
       } finally {
         state.finished = true;

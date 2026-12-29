@@ -16,7 +16,6 @@
 // without the DOM lib, and @types/node declares TextDecoder only as a value,
 // so the global name has no type to refer to here.
 import { TextDecoder } from 'node:util';
-import { cutPoint } from './redact';
 
 export type LogStreamName = 'stdout' | 'stderr';
 
@@ -252,8 +251,6 @@ export class LogDemuxer {
  * container writing without newlines could otherwise accumulate.
  */
 const MAX_HELD_LINE = 64 * 1024;
-/** How much is kept past a cut, so that a secret lying across it is seen whole. */
-const MAX_SECRET = 8 * 1024;
 
 /**
  * Frames into whole lines, keeping each line's stream.
@@ -264,21 +261,40 @@ const MAX_SECRET = 8 * 1024;
  * Cut at the edge of each, a line reads as two and a token in it as two halves
  * that no longer look like one to the redactor. So the tail of a frame is held
  * until its line break arrives, per stream, since stdout and stderr interleave.
+ *
+ * What cannot be held any longer is cut at a space, which no secret contains, and
+ * so never through one. Text that goes on past the limit without a single space
+ * is no line anyone reads, and is left out, with a note in its place.
  */
 export class LineSplitter {
   private readonly held: Record<LogFrame['stream'], string> = { stdout: '', stderr: '' };
+  /** Whether a stream is still in the middle of something being left out. */
+  private readonly skipping: Record<LogFrame['stream'], boolean> = { stdout: false, stderr: false };
+
+  constructor(private readonly longest = MAX_HELD_LINE) {}
 
   push({ stream, text }: LogFrame): LogFrame[] {
-    const pieces = (this.held[stream] + text).split('\n');
+    let fresh = text;
+    if (this.skipping[stream]) {
+      const end = text.search(/\s/);
+      if (end === -1) return [];
+      this.skipping[stream] = false;
+      fresh = text.slice(end);
+    }
+
+    const pieces = (this.held[stream] + fresh).split('\n');
     let rest = pieces.pop() ?? '';
-    // Past the cap, what is held goes out as a line: a container that never
-    // writes a break would otherwise be buffered forever and never shown.
-    while (rest.length > MAX_HELD_LINE + MAX_SECRET) {
-      const at = cutPoint(rest.slice(0, MAX_HELD_LINE + MAX_SECRET), MAX_HELD_LINE);
-      // Nor through a character that takes two code units.
-      const cut = (rest.codePointAt(at - 1) ?? 0) > 0xffff ? at - 1 : at;
-      pieces.push(rest.slice(0, cut));
-      rest = rest.slice(cut);
+    while (rest.length > this.longest) {
+      const space = rest.slice(0, this.longest).search(/\s\S*$/);
+      if (space !== -1) {
+        pieces.push(rest.slice(0, space + 1));
+        rest = rest.slice(space + 1);
+        continue;
+      }
+      pieces.push(`[more than ${this.longest} characters without a space, not shown]`);
+      const end = rest.search(/\s/);
+      this.skipping[stream] = end === -1;
+      rest = end === -1 ? '' : rest.slice(end);
     }
     this.held[stream] = rest;
     return linesOf(stream, pieces);
@@ -300,8 +316,11 @@ function linesOf(stream: LogFrame['stream'], pieces: readonly string[]): LogFram
     .map((piece) => ({ stream, text: piece.replace(/\r$/, '') }));
 }
 
-/** The lines of a log that has been read to its end. */
+/**
+ * The lines of a log that has been read to its end. However long: what was read
+ * is bounded already, and is here whole.
+ */
 export function toLines(frames: readonly LogFrame[]): LogFrame[] {
-  const splitter = new LineSplitter();
+  const splitter = new LineSplitter(Infinity);
   return [...frames.flatMap((frame) => splitter.push(frame)), ...splitter.flush()];
 }

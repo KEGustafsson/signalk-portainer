@@ -99,24 +99,6 @@ export function redactText(input: string): string {
 }
 
 /**
- * Where to cut text in two, at `at` or as little before it as keeps a secret in
- * one piece: half of one is not recognised as anything, and the other half
- * completes it for whoever reads both.
- */
-export function cutPoint(text: string, at: number): number {
-  const secrets = TOKEN_PATTERNS.flatMap((pattern) => [...text.matchAll(pattern)]);
-  // Until nothing lies across it: one secret can hold another, a token as the
-  // password in a URL, and the start of the inner one is still inside the outer.
-  for (let cut = at; ;) {
-    const across = secrets.find(
-      ({ index, 0: secret }) => index > 0 && index < cut && index + secret.length > cut,
-    );
-    if (!across) return cut;
-    cut = across.index;
-  }
-}
-
-/**
  * Deep-copies a value with secret-looking keys replaced. Used on every facade
  * response and on anything handed to the debug logger.
  *

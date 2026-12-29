@@ -227,7 +227,8 @@ many lines to start from and how far back to reach, turn timestamps on, and turn
 Follow on to watch it live. stderr is coloured apart from ordinary output and
 can be shown on its own, and what is on screen can be downloaded as a text file.
 The buffer holds the last 5000 lines, and the view follows the tail only while
-you are already at the bottom of it.
+you are already at the bottom of it. A line longer than 64 KB is broken at a space
+in the live view; one with no space to break it at is left out, with a note.
 
 Streaming uses Server-Sent Events, so it inherits the Signal K session cookie. A
 stream that stops says why and offers to start again. A container started without a TTY has its stdout and
