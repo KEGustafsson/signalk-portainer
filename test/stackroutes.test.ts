@@ -318,10 +318,7 @@ describe('facade stack writes', () => {
   describe('secrets in what the editor round-trips', () => {
     const FILE =
       'services:\n  app:\n    image: app:1\n    # postgres://boat:hunter2@db/boat, was [redacted]\n';
-    const ENV = [
-      { name: 'INFLUX_URL', value: 'http://admin:s3cret@influx:8086' },
-      { name: 'NOTE', value: 'logs show [redacted]' },
-    ];
+    const ENV = [{ name: 'INFLUX_URL', value: 'http://admin:s3cret@influx:8086/#[redacted]' }];
     const held = { ...fixtures.stacks[0], Env: ENV };
 
     beforeEach(() => {
@@ -366,7 +363,7 @@ describe('facade stack writes', () => {
         (await request(server).get('/api/stacks')).body,
       );
       const env = list.stacks[0]?.Env;
-      expect(env?.[0]?.value).toBe('http://admin:[redacted]@influx:8086');
+      expect(env?.[0]?.value).toBe('http://admin:[redacted]@influx:8086/#[redacted]');
 
       const res = await request(server).put('/api/stacks/3').send({ content: FILE, env });
 

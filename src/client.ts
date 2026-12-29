@@ -1592,10 +1592,10 @@ export class PortainerClient {
     const path = `/api/stacks/${id}`;
     // The list of stacks shows these masked. Written back from there, a mask
     // would take the place of the secret it stands for, and nothing could bring
-    // that back. One that is there already is only text.
+    // that back. In a value that has not changed it is only text.
     const held = new Map(pairs(stack.Env ?? []).map(({ name, value }) => [name, value]));
     const masked = update.env?.find(
-      ({ name, value }) => value.includes(MASK) && !held.get(name)?.includes(MASK),
+      ({ name, value }) => value.includes(MASK) && value !== held.get(name),
     );
     if (masked) {
       throw new PortainerError({
