@@ -89,7 +89,7 @@ export class Watchdog {
 
   /** Consecutive failed polls per instance, so a blip does not alarm. */
   private readonly misses = new Map<string, number>();
-  /** Consecutive polls each watched container was seen not running. */
+  /** Consecutive polls each path's container was seen not running. */
   private readonly downPolls = new Map<string, number>();
 
   /**
@@ -160,6 +160,8 @@ export class Watchdog {
     // removed, and a watch still holding it would otherwise claim the path of the
     // container that took its place, and speak over the watch that can see it.
     looked.sort((a, b) => Number(!a.resolved) - Number(!b.resolved));
+    /** Paths a watch has moved off, and which one. */
+    const left = new Map<string, string>();
 
     for (const { entry, found, resolved } of looked) {
       // While the container exists its own key names the path, so the alarm
@@ -178,18 +180,7 @@ export class Watchdog {
             normalizeSegment(entry.container),
           ));
 
-      // The watch moved paths — clear the one being abandoned, or its alarm
-      // stands forever with nothing left to take it down.
-      if (previous && previous !== path) {
-        this.push(
-          notifications,
-          previous,
-          'normal',
-          `Container ${entry.container} is now reported under a different key`,
-        );
-        this.states.delete(previous);
-        this.published.delete(previous);
-      }
+      if (previous && previous !== path) left.set(previous, entry.container);
       this.paths.set(identity, path);
       // Two entries can name one container, by name and by id. Both writing its
       // path, in their own words, re-sent the alarm on every read.
@@ -202,7 +193,7 @@ export class Watchdog {
       // hung AIS logger this watchdog exists to catch.
       const unhealthy = found ? /\(unhealthy\)/i.test(found.Status ?? '') : false;
       if (found && found.State === 'running' && !unhealthy) {
-        this.downPolls.delete(identity);
+        this.downPolls.delete(path);
         this.push(notifications, path, 'normal', `Container ${entry.container} is running`);
         continue;
       }
@@ -210,7 +201,7 @@ export class Watchdog {
       // A state a container passes through, or an absence a recreate
       // explains, is given one more poll to resolve itself. Everything else
       // is alarmed at once.
-      const down = count(this.downPolls, identity);
+      const down = count(this.downPolls, path);
       const transient = !found || TRANSIENT_STATES.includes(found.State);
       if (transient && down < CONTAINER_DOWN_POLLS) continue;
 
@@ -239,6 +230,21 @@ export class Watchdog {
           found.State === 'paused' ? ['visual'] : undefined,
         );
       }
+    }
+
+    // Clear what no watch reports on any more, or its alarm stands forever with
+    // nothing left to take it down.
+    for (const [path, container] of left) {
+      if (spoken.has(path)) continue;
+      this.push(
+        notifications,
+        path,
+        'normal',
+        `Container ${container} is now reported under a different key`,
+      );
+      this.states.delete(path);
+      this.published.delete(path);
+      this.downPolls.delete(path);
     }
 
     return notifications;

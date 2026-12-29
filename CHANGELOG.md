@@ -31,8 +31,8 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   compose file and environment were masked on their way to the editor like any
   other answer, and Deploy sent the mask back: changing one image tag stored
   `[redacted]` over every password in a URL, token and JWT the stack held. The
-  editor now gets what Portainer holds, and a write that carries the mask is
-  refused.
+  editor now gets what Portainer holds, and a mask written back over a variable
+  or a repository password is refused.
 - **An event is answered by Docker, not by a recent list.** The read it prompts
   could be served from the list the panel had fetched up to five seconds before,
   so a container that had just died was published as running and its alarm waited

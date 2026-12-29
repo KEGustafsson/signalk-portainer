@@ -523,8 +523,9 @@ Answers have what looks like a secret masked as `[redacted]`: Portainer and JWT
 tokens, and passwords inside URLs. A password that looks like any other word does
 not, so `GET /stacks` shows a variable `DB_PASSWORD=hunter2` as it is.
 `GET /stacks/:id/file` masks nothing, since a mask in the editor is what the next
-deploy would store, and a write with `[redacted]` in its compose file, variables or
-repository password is refused rather than saved over the real value.
+deploy would store. An update that would put `[redacted]` in a variable that does not
+hold it already is refused rather than saved over the real value, and so is
+`[redacted]` for a repository password.
 
 `POST /stacks/:id/redeploy` takes `?prune=` and `?pullImage=` as before, and also
 a JSON body: `{ prune, pullImage, username, password }`. The credentials are for

@@ -4,7 +4,7 @@ import { Agent, getGlobalDispatcher, fetch as undiciFetch, type Dispatcher } fro
 import { TtlCache, TTL } from './cache';
 import { messageOf, PortainerError } from './errors';
 import { LogDemuxer, type LogFrame } from './logframes';
-import { redactText, redactValue } from './redact';
+import { MASK, redactText, redactValue } from './redact';
 import {
   EDGE_ENVIRONMENT_TYPES,
   EnvironmentType,
@@ -1590,6 +1590,22 @@ export class PortainerClient {
     const stack = await this.stack(id);
     if (stack.GitConfig?.URL) throw fromGit(stack.Name);
     const path = `/api/stacks/${id}`;
+    // The list of stacks shows these masked. Written back from there, a mask
+    // would take the place of the secret it stands for, and nothing could bring
+    // that back. One that is there already is only text.
+    const held = new Map(pairs(stack.Env ?? []).map(({ name, value }) => [name, value]));
+    const masked = update.env?.find(
+      ({ name, value }) => value.includes(MASK) && !held.get(name)?.includes(MASK),
+    );
+    if (masked) {
+      throw new PortainerError({
+        status: 400,
+        method: 'PUT',
+        path,
+        message: `the value of ${masked.name} contains ${MASK}, which stands in for a secret rather than being one`,
+        hint: 'read the environment from GET /stacks/:id/file, which masks nothing',
+      });
+    }
     const startedAt = performance.now();
     const answered = await this.stackWrite('PUT', `${path}?${await this.endpointQuery()}`, {
       StackFileContent: update.content,
@@ -1615,8 +1631,9 @@ export class PortainerClient {
    * From 2.44 the interval stored here schedules nothing: polling belongs to
    * the repository's Source, which every stack from that repository shares and
    * which this plugin therefore leaves alone. Portainer reports the Source's
-   * interval as the stack's own on every read, also once the stack has none. `pollsElsewhere` says when that is so and the write concerned
-   * the interval, whether setting it or trying to stop it.
+   * interval as the stack's own on every read, also once the stack has none.
+   * `pollsElsewhere` says when that is so and the write concerned the interval,
+   * whether setting it or trying to stop it.
    *
    * That route rewrites a good deal more than auto-update. On every release
    * from 2.19 to the current one it assigns `ReferenceName`, `TLSSkipVerify`,
