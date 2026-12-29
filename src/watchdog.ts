@@ -1,5 +1,6 @@
 import type { InstanceSnapshot } from './deltas';
 import { assignKeys, joinPath, matchesContainerRef, normalizeSegment } from './paths';
+import type { DockerContainer } from './types';
 
 /**
  * Containers that are supposed to be running, and the Signal K alarms raised
@@ -139,13 +140,20 @@ export class Watchdog {
     if (watched.length === 0) return notifications;
 
     const keys = assignKeys(snapshot.containers);
+    const keyOf = (container: DockerContainer): string => keys.get(container.Id)?.key ?? '';
     const spoken = new Set<string>();
 
     const looked = watched.map((entry) => {
-      const found = snapshot.containers.find((container) =>
-        matchesContainerRef(container, keys.get(container.Id)?.key ?? '', entry.container),
+      const named = snapshot.containers.filter((container) =>
+        matchesContainerRef(container, keyOf(container), entry.container),
       );
-      return { entry, found, resolved: found && keys.get(found.Id)?.key };
+      // One that has been replaced, and is still there, can answer to this by its
+      // name. The one whose path it is goes first, then any that has a path.
+      const found =
+        named.find((container) => keyOf(container) === normalizeSegment(entry.container)) ??
+        named.find(keyOf) ??
+        named[0];
+      return { entry, found, resolved: found && keyOf(found) };
     });
     // Those whose container has a path first. An id outlives the container it
     // named, or names one that has been replaced and is only waiting to be

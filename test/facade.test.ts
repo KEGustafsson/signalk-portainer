@@ -655,6 +655,7 @@ describe('facade log streaming', () => {
 
     expect(res.status).toBe(200);
     expect(res.headers['content-type']).toContain('text/event-stream');
+    expect(res.headers['cache-control']).toBe('no-store, no-transform');
     // Proxies that buffer would hold every line until a stream that never ends.
     expect(res.headers['x-accel-buffering']).toBe('no');
     expect(events(res.text)).toEqual([

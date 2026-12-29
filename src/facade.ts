@@ -1211,7 +1211,7 @@ async function streamLogs(
     // connected, and until they are sent an error can still become a status.
     res.writeHead(200, {
       'content-type': 'text/event-stream',
-      'cache-control': 'no-cache, no-transform',
+      'cache-control': 'no-store, no-transform',
       connection: 'keep-alive',
       // Proxies that buffer would hold every line until the stream ended,
       // which for a follow stream is never.

@@ -451,12 +451,13 @@ describe('Watchdog', () => {
     ]);
   });
 
+  const labels = {
+    'com.docker.compose.project': 'boat',
+    'com.docker.compose.service': 'ais',
+    'com.docker.compose.container-number': '1',
+  };
+
   it('nor to the one whose container has been replaced and is still there', () => {
-    const labels = {
-      'com.docker.compose.project': 'boat',
-      'com.docker.compose.service': 'ais',
-      'com.docker.compose.container-number': '1',
-    };
     const watchdog = new Watchdog('system.docker', [
       { instance: 'boat', container: 'c1f0e2a3' },
       { instance: 'boat', container: 'boat_ais' },
@@ -472,6 +473,23 @@ describe('Watchdog', () => {
     );
 
     expect(Object.values(states(replaced))).not.toContain('alarm');
+  });
+
+  it.each([
+    ['boat_ais', '/boat-ais', '/boat-ais-1'],
+    ['ais-logger', '/ais.logger', '/ais-logger'],
+  ])('nor to the one it replaced, when that answers to %s too', (watch, before, now) => {
+    const watchdog = new Watchdog('system.docker', [{ instance: 'boat', container: watch }]);
+
+    const replaced = watchdog.evaluate(
+      'boat',
+      up([
+        container({ Labels: labels, Names: [before], State: 'exited' }),
+        container({ Labels: labels, Names: [now], Id: 'ffff0000ffff0000', Created: 1 }),
+      ]),
+    );
+
+    expect(states(replaced)['notifications.system.docker.boat.containers.boat_ais']).toBe('normal');
   });
 
   it('raises one alarm for a container watched by name and by id', () => {
