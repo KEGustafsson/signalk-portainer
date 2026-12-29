@@ -143,6 +143,34 @@ describe('StackEditor', () => {
     expect((onDeploy.mock.calls[0]?.[0] as StackDeployment).pullImage).toBe(true);
   });
 
+  it('lets go of pruning when it stops being allowed', async () => {
+    // Ticked, then disabled: it could not be unticked, and every deploy from
+    // this editor would have been refused.
+    const user = userEvent.setup();
+    const onDeploy = jest.fn<void, [StackDeployment]>();
+    const editor = (canPrune: boolean) => (
+      <StackEditor
+        target={{ kind: 'existing', stack: fileStack }}
+        instance="boat"
+        canDeploy
+        canPrune={canPrune}
+        busy={false}
+        onDeploy={onDeploy}
+        onClose={jest.fn()}
+      />
+    );
+    const { rerender } = render(editor(true));
+    await screen.findByLabelText('Variable 1 name');
+    await user.click(screen.getByLabelText('Remove services no longer in the file'));
+
+    rerender(editor(false));
+    expect(screen.getByLabelText('Remove services no longer in the file')).not.toBeChecked();
+    await user.click(screen.getByLabelText('Pull images again'));
+    await user.click(screen.getByRole('button', { name: 'Deploy' }));
+
+    expect(onDeploy.mock.calls[0]?.[0].prune).toBe(false);
+  });
+
   it('offers pruning only where it would be allowed, and never for a new stack', async () => {
     renderEditor({ canPrune: false });
     await screen.findByLabelText('Variable 1 name');

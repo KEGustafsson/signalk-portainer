@@ -3,12 +3,16 @@
  * that leaves the plugin passes through here.
  */
 
+/**
+ * What a secret looks like. A container decides what is in its log, so each of
+ * these is written to look at a long run of text once, rather than once more
+ * from every place in it that a match might have started.
+ */
 const TOKEN_PATTERNS: readonly RegExp[] = [
   /ptr_[A-Za-z0-9+/=_-]+/g,
-  // The first part is bounded, as the scheme below is: they are what is retried
-  // from every word of a long run that turns out not to be one, and a container
-  // decides what is in its log.
-  /\beyJ[A-Za-z0-9_-]{1,2048}\.[A-Za-z0-9_-]+\.[A-Za-z0-9_.+/=-]*/g,
+  // A JWT, from the start of the word it is in: only a word with two more
+  // joined on by dots can hold one, however long its first part.
+  /(?<![\w-])(?=[\w-]+\.[\w-]+\.)([\w-]*?\b)eyJ[\w-]+\.[\w-]+\.[\w.+/=-]*/g,
   // Credentials embedded in a URL — `https://user:secret@host` — which a
   // transport failure would otherwise quote back at the operator in its hint,
   // and a git repository address for a stack carries as often as not. The
@@ -17,7 +21,7 @@ const TOKEN_PATTERNS: readonly RegExp[] = [
   // the secret rather than half of it. The user is optional too, because that
   // is how redis is addressed, and the password runs to the last `@`: a literal
   // one inside it is accepted by browsers and by Go alike.
-  /(\b[a-z][a-z0-9+.-]{0,30}:\/\/)([^/@\s:]*)(?::([^/\s]+))?@/gi,
+  /:\/\/([^/@\s:]*)(?::([^/\s]+))?@/g,
 ];
 
 /** What stands in for a secret. Never a value to be sent anywhere. */
@@ -41,15 +45,15 @@ export class Verbatim<T> {
 }
 
 /**
- * How each pattern is replaced. The URL one keeps the scheme, and keeps the
- * user only where there is a password to take its place — userinfo with no
- * password is a token, and naming it would be publishing it.
+ * How each pattern is replaced. The URL one keeps the user only where there is a
+ * password to take its place — userinfo with no password is a token, and naming
+ * it would be publishing it.
  */
 const REPLACEMENTS: readonly (string | ((...groups: string[]) => string))[] = [
   MASK,
-  MASK,
-  (_match: string, scheme: string, user: string, password?: string) =>
-    password === undefined ? `${scheme}${MASK}@` : `${scheme}${user}:${MASK}@`,
+  `$1${MASK}`,
+  (_match: string, user: string, password?: string) =>
+    password === undefined ? `://${MASK}@` : `://${user}:${MASK}@`,
 ];
 
 /**
@@ -92,6 +96,21 @@ export function redactText(input: string): string {
       ? text.replace(pattern, replacement)
       : text.replace(pattern, replacement);
   }, input);
+}
+
+/**
+ * Where to cut text in two, at `at` or as little before it as keeps a secret in
+ * one piece: half of one is not recognised as anything, and the other half
+ * completes it for whoever reads both.
+ */
+export function cutPoint(text: string, at: number): number {
+  for (const pattern of TOKEN_PATTERNS) {
+    for (const match of text.matchAll(pattern)) {
+      if (match.index >= at) break;
+      if (match.index > 0 && match.index + match[0].length > at) return match.index;
+    }
+  }
+  return at;
 }
 
 /**

@@ -66,7 +66,18 @@ describe('redactValue', () => {
     const startedAt = performance.now();
     redactText('a-'.repeat(50_000));
     redactText('eyJ-'.repeat(25_000));
+    redactText(`${'eyJ-'.repeat(25_000)}.${'eyJ-'.repeat(25_000)}`);
+    redactText('://a:'.repeat(20_000));
     expect(performance.now() - startedAt).toBeLessThan(1_000);
+  });
+
+  it('masks a JWT however long its header is, and wherever in a word it starts', () => {
+    const jwt = `eyJ${'a'.repeat(5_000)}.eyJ${'b'.repeat(5_000)}.sig`;
+    expect(redactText(`token-${jwt} ok`)).toBe('token-[redacted] ok');
+    expect(redactText(`a.${jwt}`)).toBe('a.[redacted]');
+    // Dotted words are not tokens.
+    expect(redactText('eyJust.a.name some.dotted.word')).toBe('[redacted] some.dotted.word');
+    expect(redactText('www.example.com')).toBe('www.example.com');
   });
 
   it('matches secret keys regardless of separators or casing', () => {

@@ -451,6 +451,29 @@ describe('Watchdog', () => {
     ]);
   });
 
+  it('nor to the one whose container has been replaced and is still there', () => {
+    const labels = {
+      'com.docker.compose.project': 'boat',
+      'com.docker.compose.service': 'ais',
+      'com.docker.compose.container-number': '1',
+    };
+    const watchdog = new Watchdog('system.docker', [
+      { instance: 'boat', container: 'c1f0e2a3' },
+      { instance: 'boat', container: 'boat_ais' },
+    ]);
+    watchdog.evaluate('boat', up([container({ Labels: labels })]));
+
+    const replaced = watchdog.evaluate(
+      'boat',
+      up([
+        container({ Labels: labels, State: 'exited' }),
+        container({ Labels: labels, Id: 'ffff0000ffff0000', Created: 1 }),
+      ]),
+    );
+
+    expect(Object.values(states(replaced))).not.toContain('alarm');
+  });
+
   it('raises one alarm for a container watched by name and by id', () => {
     const watchdog = new Watchdog('system.docker', [
       { instance: 'boat', container: 'ais-logger' },

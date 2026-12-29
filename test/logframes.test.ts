@@ -1,4 +1,11 @@
-import { LogDemuxer, looksMultiplexed, toLines, type LogFrame } from '../src/logframes';
+import {
+  LineSplitter,
+  LogDemuxer,
+  looksMultiplexed,
+  toLines,
+  type LogFrame,
+} from '../src/logframes';
+import { redactText } from '../src/redact';
 
 /** One Docker log frame around arbitrary payload bytes: 8-byte header, then them. */
 const byteFrame = (stream: 1 | 2, payload: ArrayLike<number>): Uint8Array => {
@@ -276,6 +283,44 @@ describe('toLines', () => {
       { stream: 'stdout', text: 'token=ptr_AAAABBBB done' },
       { stream: 'stdout', text: 'last' },
     ]);
+  });
+
+  describe('a line too long to wait for the end of', () => {
+    const CAP = 64 * 1024;
+    /** What comes out for a line that arrives in these pieces. */
+    const split = (...pieces: string[]): string[] =>
+      toLines([...pieces, '\n'].map((text) => ({ stream: 'stdout' as const, text }))).map(
+        ({ text }) => text,
+      );
+
+    it('is not cut through a secret, whichever read brings the rest of it', () => {
+      // Each half is redacted by itself, and looks like nothing.
+      const token = `ptr_${'A'.repeat(40)}`;
+      const filler = 'x '.repeat(CAP / 2 - 1);
+      const tail = ' y'.repeat(CAP);
+      const whole = split(`${filler}${token}${tail}`);
+      const apart = split(`${filler}pt`, `r_${'A'.repeat(40)}${tail}`);
+
+      for (const lines of [whole, apart]) {
+        expect(lines.length).toBeGreaterThan(1);
+        expect(lines.join('')).toBe(`${filler}${token}${tail}`);
+        expect(lines.map(redactText).join('')).not.toContain('AAAA');
+      }
+    });
+
+    it('is not cut through a character', () => {
+      const text = `${'x'.repeat(CAP - 1)}😀${'y'.repeat(CAP)}`;
+      const lines = split(text);
+      expect(lines.join('')).toBe(text);
+      // Which throws on half a character.
+      expect(() => lines.map((line) => encodeURIComponent(line))).not.toThrow();
+    });
+
+    it('still goes out when it never ends', () => {
+      const splitter = new LineSplitter();
+      const endless = { stream: 'stdout' as const, text: `ptr_${'A'.repeat(3 * CAP)}` };
+      expect(splitter.push(endless).length).toBeGreaterThan(0);
+    });
   });
 
   it('drops the carriage return of CRLF output', () => {

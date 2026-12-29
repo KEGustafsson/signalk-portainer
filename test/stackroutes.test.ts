@@ -364,6 +364,7 @@ describe('facade stack writes', () => {
         { content: 'services: {}', env: [{ name: 'A', value: '[redacted]' }] },
       ],
       ['POST', '/api/stacks', { name: 'new', content: 'x: [redacted]' }],
+      ['POST', '/api/stacks/5/redeploy', { username: 'deploy', password: '[redacted]' }],
     ] as const)('refuses to %s the mask back (%s, %j)', async (method, path, payload) => {
       const server = request(app());
       const res = await (method === 'PUT' ? server.put(path) : server.post(path)).send(payload);

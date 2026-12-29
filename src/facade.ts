@@ -324,6 +324,12 @@ export function registerRoutes(router: Router, deps: FacadeDeps): FacadeHandle {
   const openStreams = new Set<() => void>();
 
   router.use(sameOriginOnly(deps.log));
+  // Nothing here is worth keeping, and a stack's file is worth not keeping: it
+  // is the one answer with its secrets in it.
+  router.use((_req, res, next) => {
+    res.set('cache-control', 'no-store');
+    next();
+  });
 
   // ── instances and health ────────────────────────────────────────────────
 
@@ -1709,6 +1715,7 @@ function readAuthentication(
       'send both, or a token as the password on its own',
     );
   }
+  refuseMask(password, 'the repository password', method, path);
   return { username, password };
 }
 

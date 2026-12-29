@@ -141,24 +141,24 @@ export class Watchdog {
     const keys = assignKeys(snapshot.containers);
     const spoken = new Set<string>();
 
-    const looked = watched.map((entry) => ({
-      entry,
-      found: snapshot.containers.find((container) =>
+    const looked = watched.map((entry) => {
+      const found = snapshot.containers.find((container) =>
         matchesContainerRef(container, keys.get(container.Id)?.key ?? '', entry.container),
-      ),
-    }));
-    // Those that found something first. An id outlives the container it named, and
-    // a watch still holding one would otherwise claim the path of the container
-    // that took its place, and speak over the watch that can see it.
-    looked.sort((a, b) => Number(!a.found) - Number(!b.found));
+      );
+      return { entry, found, resolved: found && keys.get(found.Id)?.key };
+    });
+    // Those whose container has a path first. An id outlives the container it
+    // named, or names one that has been replaced and is only waiting to be
+    // removed, and a watch still holding it would otherwise claim the path of the
+    // container that took its place, and speak over the watch that can see it.
+    looked.sort((a, b) => Number(!a.resolved) - Number(!b.resolved));
 
-    for (const { entry, found } of looked) {
+    for (const { entry, found, resolved } of looked) {
       // While the container exists its own key names the path, so the alarm
       // sits beside the container's data paths. While it does not, the last
       // path used is kept — and the configured name only when there is none.
       const identity = `${entry.instance}/${entry.container}`;
       const previous = this.paths.get(identity);
-      const resolved = found ? keys.get(found.Id)?.key : undefined;
       const path = resolved
         ? joinPath('notifications', this.prefix, instance, 'containers', resolved)
         : (previous ??

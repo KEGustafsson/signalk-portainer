@@ -153,6 +153,17 @@ describe('a service with more containers than it has places', () => {
     expect(keyed(...history)).toEqual({ [OLD]: 'boat_ais' });
   });
 
+  it('does not take two projects for one because their keys read the same', () => {
+    const dashed = compose(OLD, 'running', { 'com.docker.compose.project': 'foo-bar' });
+    const underscored = compose(NEW, 'running', { 'com.docker.compose.project': 'foo_bar' });
+    expect(Object.keys(keyed(dashed, underscored)).sort()).toEqual([OLD, NEW]);
+  });
+
+  it('does not depend on the order Docker listed two of the same age in', () => {
+    const [one, other] = [compose(OLD, 'exited'), compose(NEW, 'exited')];
+    expect(keyed(one, other)).toEqual(keyed(other, one));
+  });
+
   it('tells replicas apart, and the same way when one of them is down', () => {
     const both = keyed(task(OLD, 'running', 1), task(NEW, 'running', 1, 2));
     expect(new Set(Object.values(both)).size).toBe(2);

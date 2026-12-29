@@ -69,7 +69,7 @@ export class DeltaPoller {
    * that has already published, and is dropped rather than painting over it.
    */
   private readonly tickets = new Map<string, number>();
-  private readonly newest = new Map<string, number>();
+  private readonly newest = new Map<string, { ticket: number; snapshot: InstanceSnapshot }>();
   private stopped = false;
 
   constructor(private readonly deps: PollerDeps) {}
@@ -212,19 +212,28 @@ export class DeltaPoller {
     // instance. Whichever started later saw the later Docker, so an older
     // read that lands afterwards is dropped: publishing it would put the
     // container back the way it was until something read again.
-    if (ticket < (this.newest.get(name) ?? 0)) return;
-    this.newest.set(name, ticket);
+    const newest = this.newest.get(name);
+    const superseded = newest !== undefined && ticket < newest.ticket;
+    if (!superseded) this.newest.set(name, { ticket, snapshot });
     try {
-      const built = this.builderFor(name).build(snapshot);
-      if (built.values.length > 0 || built.meta.length > 0) {
-        this.deps.publish(built.values, built.meta);
+      if (!superseded) {
+        const built = this.builderFor(name).build(snapshot);
+        if (built.values.length > 0 || built.meta.length > 0) {
+          this.deps.publish(built.values, built.meta);
+        }
       }
-
-      if (this.deps.watchdog) {
-        const notifications = this.deps.watchdog.evaluate(name, snapshot, early);
+      // A poll has passed all the same, and the watchdog counts them: judged by
+      // the newer picture, or a container whose events keep overtaking the polls
+      // would never use up its grace.
+      if (this.deps.watchdog && !(superseded && early)) {
+        const notifications = this.deps.watchdog.evaluate(
+          name,
+          superseded ? newest.snapshot : snapshot,
+          early,
+        );
         if (notifications.length > 0) this.deps.publishNotifications?.(notifications);
       }
-      if (this.deps.onKeys && snapshot.reachable) {
+      if (!superseded && this.deps.onKeys && snapshot.reachable) {
         this.deps.onKeys(name, keyed(snapshot.containers));
       }
     } catch (cause) {

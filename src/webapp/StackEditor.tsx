@@ -100,7 +100,10 @@ export function StackEditor({
   const [composeFile, setComposeFile] = useState(existing?.GitConfig?.ConfigFilePath ?? '');
   const [username, setUsername] = useState('');
   const [password, setPassword] = useState('');
-  const [prune, setPrune] = useState(false);
+  const [wantsPrune, setPrune] = useState(false);
+  // Not merely disabled once it is no longer allowed: ticked and stuck, it would
+  // have every deploy from here refused.
+  const prune = wantsPrune && canPrune;
   const [pullImage, setPullImage] = useState(false);
   const [loading, setLoading] = useState(existing !== undefined);
   const [loadError, setLoadError] = useState<ApiError | undefined>(undefined);

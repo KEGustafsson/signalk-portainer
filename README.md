@@ -404,7 +404,8 @@ A service keeps its path while it is being replaced. The container compose has
 created but not started yet, and the finished tasks Swarm keeps around, carry the
 same labels as the one that is running, so each replica is spoken for by one
 container: the running one, or the newest while none is. The others get no path of
-their own. A one-off started with `docker compose run` goes by its own name.
+their own. With more than one replica each path ends in its container's id, as any
+shared key does, so there a replaced replica does get a new one. A one-off started with `docker compose run` goes by its own name.
 
 A container that disappears has its paths published once as `null` and then
 dropped, so a dashboard clears instead of showing a gauge for something that no
@@ -516,10 +517,12 @@ it fetches the image first. It is how a container started by hand — outside an
 stack — is moved to a newer image, and it needs Portainer 2.19 or newer. A stack's
 containers are updated by redeploying the stack instead.
 
-Answers have the secrets in them masked as `[redacted]`: tokens, and passwords
-inside URLs. `GET /stacks/:id/file` is the exception, since a mask in the
-editor is what the next deploy would store. The stack list stays masked, and a
-write carrying `[redacted]` is refused rather than saved over the real value.
+Answers have what looks like a secret masked as `[redacted]`: Portainer and JWT
+tokens, and passwords inside URLs. A password that looks like any other word does
+not, so `GET /stacks` shows a variable `DB_PASSWORD=hunter2` as it is.
+`GET /stacks/:id/file` masks nothing, since a mask in the editor is what the next
+deploy would store, and a write with `[redacted]` in its compose file, variables or
+repository password is refused rather than saved over the real value.
 
 `POST /stacks/:id/redeploy` takes `?prune=` and `?pullImage=` as before, and also
 a JSON body: `{ prune, pullImage, username, password }`. The credentials are for

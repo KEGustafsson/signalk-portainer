@@ -3,6 +3,7 @@ import { normalizeConfig } from '../src/config';
 import type { MetaValue, PathValue } from '../src/deltas';
 import { DeltaPoller } from '../src/poller';
 import { InstanceRegistry } from '../src/registry';
+import { Watchdog } from '../src/watchdog';
 import * as fixtures from './fixtures';
 import { createMockAgent, restoreGlobalDispatcher } from './support';
 
@@ -293,6 +294,51 @@ describe('DeltaPoller', () => {
       expect(published).toHaveLength(1);
       expect(paths(0)['system.docker.boat.containers.ais_logger.state']).toBeUndefined();
     });
+  });
+
+  it('counts a poll for the watchdog even when an event overtook it', async () => {
+    // Dropped along with its picture, a container whose events kept overtaking
+    // the polls stayed in its grace for good, and never raised the alarm.
+    const waiting = [{ ...fixtures.containers[1]!, State: 'created', Status: 'Created' }];
+    let hold: Promise<void> | undefined;
+    const registry = {
+      names: ['boat'],
+      get: () => ({
+        capabilities: () => Promise.resolve({ swarm: false }),
+        docker: {
+          listContainers: async () => {
+            const held = hold;
+            hold = undefined;
+            await held;
+            return waiting;
+          },
+        },
+      }),
+    } as unknown as InstanceRegistry;
+    const raised: string[] = [];
+    const poller = new DeltaPoller({
+      registry: () => registry,
+      publish: () => undefined,
+      log: (message) => logs.push(message),
+      intervalMs: 60_000,
+      pathPrefix: 'system.docker',
+      level: 'health',
+      watchdog: new Watchdog('system.docker', [{ instance: 'boat', container: 'ais-logger' }]),
+      publishNotifications: (sent) =>
+        raised.push(...sent.filter((entry) => entry.value.state === 'alarm').map((e) => e.path)),
+    });
+
+    for (let interval = 0; interval < 2; interval += 1) {
+      expect(raised).toEqual([]);
+      let release!: () => void;
+      hold = new Promise<void>((resolve) => (release = resolve));
+      const poll = poller.poll();
+      await poller.refresh('boat');
+      release();
+      await poll;
+    }
+
+    expect(raised).toHaveLength(1);
   });
 
   it('publishes each instance as its own snapshot settles', async () => {

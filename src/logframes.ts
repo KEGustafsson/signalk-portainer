@@ -16,6 +16,7 @@
 // without the DOM lib, and @types/node declares TextDecoder only as a value,
 // so the global name has no type to refer to here.
 import { TextDecoder } from 'node:util';
+import { cutPoint } from './redact';
 
 export type LogStreamName = 'stdout' | 'stderr';
 
@@ -251,6 +252,8 @@ export class LogDemuxer {
  * container writing without newlines could otherwise accumulate.
  */
 const MAX_HELD_LINE = 64 * 1024;
+/** How much is kept past a cut, so that a secret lying across it is seen whole. */
+const MAX_SECRET = 8 * 1024;
 
 /**
  * Frames into whole lines, keeping each line's stream.
@@ -270,8 +273,12 @@ export class LineSplitter {
     let rest = pieces.pop() ?? '';
     // Past the cap, what is held goes out as a line: a container that never
     // writes a break would otherwise be buffered forever and never shown.
-    for (; rest.length > MAX_HELD_LINE; rest = rest.slice(MAX_HELD_LINE)) {
-      pieces.push(rest.slice(0, MAX_HELD_LINE));
+    while (rest.length > MAX_HELD_LINE + MAX_SECRET) {
+      const at = cutPoint(rest.slice(0, MAX_HELD_LINE + MAX_SECRET), MAX_HELD_LINE);
+      // Nor through a character that takes two code units.
+      const cut = (rest.codePointAt(at - 1) ?? 0) > 0xffff ? at - 1 : at;
+      pieces.push(rest.slice(0, cut));
+      rest = rest.slice(cut);
     }
     this.held[stream] = rest;
     return linesOf(stream, pieces);

@@ -14,6 +14,8 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   redirected write also arrived as a read that changed nothing and was reported
   as done. An address that redirects is now an error that says so: set it to
   where Portainer itself answers.
+- **Nothing the plugin answers is kept by the browser**, now that a stack's file
+  is answered with its secrets in it.
 - **More of a URL's credentials are masked.** A password containing `@`, one
   with no user in front of it as redis writes them, and one cut in half where a
   long answer was truncated all used to show.
@@ -41,8 +43,8 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   container, by name and by id, no longer raise its alarm again on every read.
 - **A recreate, a one-off or a Swarm update no longer moves a service's path.**
   Each briefly or permanently leaves a second container with the service's
-  labels, and both then lost the plain key: gauges went blank, and a watch
-  reported a running service as missing.
+  labels, and a service with one replica then lost its plain key: gauges went
+  blank, and a watch reported a running service as missing.
 - **Events and telemetry follow an environment switch at once.** The event stream
   stayed on the environment that had been left until its connection dropped.
 - **The status line recovers when the plugin does.** An error raised by one failed

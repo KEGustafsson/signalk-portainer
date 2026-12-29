@@ -951,7 +951,9 @@ export class PortainerClient {
     } finally {
       clearTimeout(handshake);
     }
-    if (!init.signal) {
+    // An error is not the stream that was asked for, whoever owns that: its body
+    // is read here, and has to end.
+    if (!init.signal || !res.ok) {
       // Unreferenced, and left to fire: a body that was consumed long ago is
       // aborted to no effect, and a body that stalled is the one this exists
       // for. Clearing it would need a hook into the moment the caller finishes
@@ -1612,8 +1614,8 @@ export class PortainerClient {
    *
    * From 2.44 the interval stored here schedules nothing: polling belongs to
    * the repository's Source, which every stack from that repository shares and
-   * which this plugin therefore leaves alone. Portainer still reports it as the
-   * stack's own. `pollsElsewhere` says when that is so and the write concerned
+   * which this plugin therefore leaves alone. Portainer reports the Source's
+   * interval as the stack's own on every read, also once the stack has none. `pollsElsewhere` says when that is so and the write concerned
    * the interval, whether setting it or trying to stop it.
    *
    * That route rewrites a good deal more than auto-update. On every release

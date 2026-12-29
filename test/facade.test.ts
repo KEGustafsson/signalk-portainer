@@ -1882,6 +1882,11 @@ describe('facade error mapping', () => {
   });
 });
 
+it('has nothing it answers kept by a browser, a stack’s unmasked file least of all', async () => {
+  const res = await request(buildApp(new InstanceRegistry(config))).get('/api/instances');
+  expect(res.headers['cache-control']).toBe('no-store');
+});
+
 describe('GET /control', () => {
   it('names the environment, so an open panel can tell it has been switched', async () => {
     const registry = new InstanceRegistry(config);

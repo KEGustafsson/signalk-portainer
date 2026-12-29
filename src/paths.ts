@@ -102,24 +102,32 @@ export function containerKey(container: DockerContainer): ContainerKey {
 /**
  * A container's place in its service: which of its replicas it is. Anything that
  * is not part of one stands for itself.
+ *
+ * Told apart by what Docker calls the service, not by the key it normalises to:
+ * projects named `foo-bar` and `foo_bar` share a key and are not one service.
  */
-function placeOf(container: DockerContainer, source: KeySource): string {
+function placeOf(container: DockerContainer): string {
   const labels = container.Labels ?? {};
-  const place =
-    source === 'compose'
-      ? labels[COMPOSE_NUMBER]
-      : source === 'swarm'
-        ? // "<service>.<slot>.<task id>", the last of which changes every time.
-          labels[SWARM_TASK]?.replace(/\.[^.]*$/, '')
-        : undefined;
-  return place ?? container.Id;
+  switch (containerKey(container).source) {
+    case 'compose': {
+      const place = [COMPOSE_PROJECT, COMPOSE_SERVICE, COMPOSE_NUMBER].map((name) => labels[name]);
+      return place.includes(undefined) ? container.Id : place.join('/');
+    }
+    case 'swarm':
+      // "<service>.<slot>.<task id>", the last of which changes every time.
+      return labels[SWARM_TASK]?.replace(/\.[^.]*$/, '') ?? container.Id;
+    default:
+      return container.Id;
+  }
 }
 
 /** Of two containers in one place, whether the first is the one to go by. */
 function outranks(container: DockerContainer, rival: DockerContainer): boolean {
   const running = container.State === 'running';
   if (running !== (rival.State === 'running')) return running;
-  return container.Created > rival.Created;
+  if (container.Created !== rival.Created) return container.Created > rival.Created;
+  // Whichever, as long as it does not depend on the order Docker listed them in.
+  return container.Id > rival.Id;
 }
 
 /**
@@ -141,8 +149,7 @@ function outranks(container: DockerContainer, rival: DockerContainer): boolean {
 export function assignKeys(containers: DockerContainer[]): Map<string, ContainerKey> {
   const places = new Map<string, DockerContainer>();
   for (const container of containers) {
-    const { key, source } = containerKey(container);
-    const place = `${key}/${placeOf(container, source)}`;
+    const place = placeOf(container);
     const rival = places.get(place);
     if (!rival || outranks(container, rival)) places.set(place, container);
   }

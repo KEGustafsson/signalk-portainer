@@ -49,6 +49,44 @@ describe('PortainerClient and redirects', () => {
   });
 });
 
+describe('PortainerClient and a stream that is refused', () => {
+  it('does not wait forever for the rest of the refusal', async () => {
+    // The caller's signal keeps a followed log open. An error is not one, and its
+    // body stalling held the viewer, and the event stream's retry, for good.
+    const server = http.createServer((req, res) => {
+      if (req.url?.startsWith('/api/endpoints?')) {
+        res.setHeader('content-type', 'application/json');
+        res.end(JSON.stringify([fixtures.localEnvironment]));
+        return;
+      }
+      res.writeHead(500, { 'content-type': 'application/json' });
+      res.write('{"message":');
+    });
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const { port } = server.address() as AddressInfo;
+    const client = new PortainerClient({
+      baseUrl: `http://127.0.0.1:${port}`,
+      auth: { mode: 'apiKey', apiKey: 'ptr_x' },
+    });
+    // The minute a body is given, taken out.
+    const real = setTimeout;
+    const timers = jest
+      .spyOn(global, 'setTimeout')
+      .mockImplementation((run, ms) => real(run, ms === 60_000 ? 50 : ms));
+
+    try {
+      await expect(client.docker.eventStream(new AbortController().signal)).rejects.toMatchObject({
+        status: 500,
+      });
+    } finally {
+      timers.mockRestore();
+      client.close();
+      server.closeAllConnections();
+      server.close();
+    }
+  });
+});
+
 describe('PortainerClient authentication', () => {
   let agent: MockAgent;
 
