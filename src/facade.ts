@@ -12,12 +12,12 @@ import type {
 } from './client';
 import { environmentHealth, environmentSupport } from './client';
 import type { PluginConfig } from './config';
-import { PolicyError, PortainerError } from './errors';
-import { redactValue } from './redact';
-import { toLines, type LogFrame } from './logframes';
+import { messageOf, PolicyError, PortainerError } from './errors';
+import { MASK, redactValue, Verbatim } from './redact';
+import { LineSplitter, toLines, type LogFrame } from './logframes';
 import { InstanceRegistry, UnknownInstanceError } from './registry';
 import { isSelfContainer, type SelfContainer } from './self';
-import { stackHoldsSelf, stackOfContainer } from './stackguard';
+import { stackHoldsSelf } from './stackguard';
 import { StreamLimiter, StreamLimitError } from './streamlimit';
 import type { ConsoleSessions } from './consolesessions';
 import { ExecTicketError, type ExecTickets } from './exectickets';
@@ -307,13 +307,6 @@ export function containerRef(req: Request, method: string, path: string): string
 const MAX_BODY_BYTES = 512 * 1024;
 
 /**
- * The longest piece of a line held while waiting for the line break that
- * ends it. Well above any log line worth reading, and far below what a
- * container writing without newlines could otherwise accumulate.
- */
-const MAX_HELD_LINE = 64 * 1024;
-
-/**
  * The plugin's own REST surface. Signal K authenticates the request before it
  * reaches here; responses are redacted on the way out.
  *
@@ -331,6 +324,12 @@ export function registerRoutes(router: Router, deps: FacadeDeps): FacadeHandle {
   const openStreams = new Set<() => void>();
 
   router.use(sameOriginOnly(deps.log));
+  // Nothing here is worth keeping, and a stack's file is worth not keeping: it
+  // is the one answer with its secrets in it.
+  router.use((_req, res, next) => {
+    res.set('cache-control', 'no-store');
+    next();
+  });
 
   // ── instances and health ────────────────────────────────────────────────
 
@@ -361,7 +360,7 @@ export function registerRoutes(router: Router, deps: FacadeDeps): FacadeHandle {
       // `environmentOrNone` rather than `environment`: this route is what the
       // picker reads, and refusing to list the choices because no choice has
       // been made yet would leave the operator no way to make one.
-      const environments = await client.listEnvironments({ excludeSnapshots: true });
+      const environments = await client.listEnvironments();
       // A saved choice that no longer exists — the environment was removed
       // and recreated under a new id — must not refuse this route: it is
       // the one route that lets the operator choose again, and the config
@@ -398,8 +397,8 @@ export function registerRoutes(router: Router, deps: FacadeDeps): FacadeHandle {
   router.get(
     '/api/capabilities',
     withClient(deps, async (_req, client) => ({
-      // The panel is the one caller that can show an update banner, so it is
-      // the one caller that pays for the check.
+      // The one route that says whether Portainer has an update waiting, so the
+      // one that pays for the check.
       capabilities: await client.capabilitiesWithUpdate(),
     })),
   );
@@ -458,7 +457,8 @@ export function registerRoutes(router: Router, deps: FacadeDeps): FacadeHandle {
       // its own copy, and the two had drifted: it accepted 0 and negative ids
       // that `stackId()` refuses.
       const id = stackId(req, 'GET', '/api/stacks/:id/file');
-      return { id, content: await client.stackFile(id) };
+      const { content, env } = await client.stackFile(id);
+      return { id, content: new Verbatim(content), env: new Verbatim(env) };
     }),
   );
 
@@ -543,7 +543,7 @@ export function registerRoutes(router: Router, deps: FacadeDeps): FacadeHandle {
 
       // Checked before it is stored, so a typo cannot persist a selection that
       // points at nothing and break the panel on the next restart.
-      const environments = await client.listEnvironments({ excludeSnapshots: true });
+      const environments = await client.listEnvironments();
       const match = environments.find((environment) => environment.Id === id);
       if (!match) {
         throw new PortainerError({
@@ -581,9 +581,7 @@ export function registerRoutes(router: Router, deps: FacadeDeps): FacadeHandle {
         // The selection is live either way; only its survival across a restart
         // is at stake, so this reports rather than fails the request.
         persisted = false;
-        deps.log(
-          `could not save the environment selection: ${cause instanceof Error ? cause.message : String(cause)}`,
-        );
+        deps.log(`could not save the environment selection: ${messageOf(cause)}`);
       }
 
       return {
@@ -674,7 +672,7 @@ export function registerRoutes(router: Router, deps: FacadeDeps): FacadeHandle {
       // Turning it off is the cure for exactly that, so it is never refused.
       if (enabling) await requireStackNotSelf(deps, client, id, 'enable auto-update on');
 
-      const state = await client.stackAutoUpdate(id, settings);
+      const { pollsElsewhere, ...state } = await client.stackAutoUpdate(id, settings);
       audit(
         deps,
         req,
@@ -683,7 +681,18 @@ export function registerRoutes(router: Router, deps: FacadeDeps): FacadeHandle {
         undefined,
         'stack',
       );
-      return { id, action: 'autoupdate', ok: true, autoUpdate: state };
+      return {
+        id,
+        action: 'autoupdate',
+        ok: true,
+        autoUpdate: state,
+        ...(pollsElsewhere
+          ? {
+              warning:
+                'This Portainer polls by the repository’s Source rather than by the stack, so the schedule was not changed: set or clear it under GitOps → Sources in Portainer',
+            }
+          : {}),
+      };
     }),
   );
 
@@ -699,26 +708,11 @@ export function registerRoutes(router: Router, deps: FacadeDeps): FacadeHandle {
       const update = readStackUpdate(req);
       // Same reason as redeploy: a prune deletes whatever the new file dropped.
       if (update.prune) requireDestructiveAllowed(deps);
-      const pruneNote = update.prune ? await pruneWarning(client) : undefined;
-      const result = await client.updateStack(id, update);
+      const warning = update.prune ? await pruneWarning(client) : undefined;
+      await client.updateStack(id, update);
 
       audit(deps, req, `update${update.prune ? ' --prune' : ''}`, String(id), undefined, 'stack');
-      const warnings = [
-        // Said out loud rather than left to be discovered when the webhook
-        // stops firing: Portainer drops auto-update on every stack update.
-        ...(result.autoUpdateRemoved
-          ? [
-              'Portainer removed this stack’s auto-update settings; its webhook URL no longer works and has to be recreated',
-            ]
-          : []),
-        ...(pruneNote ? [pruneNote] : []),
-      ];
-      return {
-        id,
-        action: 'update',
-        ok: true,
-        ...(warnings.length > 0 ? { warning: warnings.join('. ') } : {}),
-      };
+      return { id, action: 'update', ok: true, ...(warning ? { warning } : {}) };
     }),
   );
 
@@ -800,14 +794,6 @@ export function registerRoutes(router: Router, deps: FacadeDeps): FacadeHandle {
   );
 
   /**
-   * Frees the space unused images are holding.
-   *
-   * `?all=true` widens it from untagged layers to every image no container
-   * references. Off by default, and asked for separately in the panel, for the
-   * same reason `removeVolumes` is: the wide one is the version that can take
-   * away the tag a rollback needed.
-   */
-  /**
    * Fetches an image, or a newer version of one already here.
    *
    * Control rather than destructive: a pull adds and removes nothing that
@@ -854,6 +840,14 @@ export function registerRoutes(router: Router, deps: FacadeDeps): FacadeHandle {
     withClient(deps, async (_req, client) => ({ registries: await client.registries() })),
   );
 
+  /**
+   * Frees the space unused images are holding.
+   *
+   * `?all=true` widens it from untagged layers to every image no container
+   * references. Off by default, and asked for separately in the panel, for the
+   * same reason `removeVolumes` is: the wide one is the version that can take
+   * away the tag a rollback needed.
+   */
   router.post(
     '/api/images/prune',
     withClient(deps, async (req, client) => {
@@ -908,10 +902,13 @@ export function registerRoutes(router: Router, deps: FacadeDeps): FacadeHandle {
    */
   router.get(
     '/api/control',
-    handle(deps, () => {
+    handle(deps, (req, registry) => {
       const control = deps.config()?.control;
       const self = deps.self();
       return {
+        // So that a panel left open learns of a switch made from another one,
+        // instead of listing one Docker host under the name of the last.
+        environment: registry.get(instanceParam(req)).describeSelf().environment,
         allowPutControl: control?.allowPutControl ?? false,
         allowDestructive: control?.allowDestructive ?? false,
         allowSelfManagement: control?.allowSelfManagement ?? false,
@@ -1080,26 +1077,7 @@ export function registerRoutes(router: Router, deps: FacadeDeps): FacadeHandle {
       // self-protection just inspected.
       const target = canonical ?? id;
 
-      switch (action) {
-        case 'start':
-          await client.docker.startContainer(target);
-          break;
-        case 'stop':
-          await client.docker.stopContainer(target);
-          break;
-        case 'restart':
-          await client.docker.restartContainer(target);
-          break;
-        case 'kill':
-          await client.docker.killContainer(target);
-          break;
-        case 'pause':
-          await client.docker.pauseContainer(target);
-          break;
-        case 'unpause':
-          await client.docker.unpauseContainer(target);
-          break;
-      }
+      await client.docker[`${action}Container`](target);
 
       audit(deps, req, action, id, canonical);
       return { id, action, ok: true };
@@ -1233,7 +1211,7 @@ async function streamLogs(
     // connected, and until they are sent an error can still become a status.
     res.writeHead(200, {
       'content-type': 'text/event-stream',
-      'cache-control': 'no-cache, no-transform',
+      'cache-control': 'no-store, no-transform',
       connection: 'keep-alive',
       // Proxies that buffer would hold every line until the stream ended,
       // which for a follow stream is never.
@@ -1252,35 +1230,7 @@ async function streamLogs(
     }, keepaliveMs);
     keepalive.unref?.();
 
-    // A frame is whatever Docker handed over in one read, and a line can be
-    // split across two of them — a TTY container's output arrives in
-    // network-sized chunks, and a non-TTY message longer than Docker's 16 KiB
-    // read buffer comes as two frames. So the tail of each frame is held
-    // until the line break that ends it arrives, per stream, since stdout
-    // and stderr interleave.
-    const partial: Record<LogFrame['stream'], string> = { stdout: '', stderr: '' };
-    const lines = (frame: LogFrame): LogFrame[] => {
-      const text = partial[frame.stream] + frame.text;
-      const pieces = text.split('\n');
-      let held = pieces.pop() ?? '';
-      // A line has to end somewhere. A container writing a very long line —
-      // or binary — would otherwise be held in memory for as long as it took
-      // to find a line break, which for a stream that never writes one is
-      // forever: nothing would reach the browser and the buffer would grow
-      // with every frame. Past this much, what is held is sent as a line.
-      while (held.length > MAX_HELD_LINE) {
-        pieces.push(held.slice(0, MAX_HELD_LINE));
-        held = held.slice(MAX_HELD_LINE);
-      }
-      partial[frame.stream] = held;
-      return toLines(pieces.map((piece) => ({ stream: frame.stream, text: `${piece}\n` })));
-    };
-    const remainder = (): LogFrame[] =>
-      (['stdout', 'stderr'] as const).flatMap((stream) => {
-        const text = partial[stream];
-        partial[stream] = '';
-        return text ? toLines([{ stream, text }]) : [];
-      });
+    const lines = new LineSplitter();
 
     const send = async (line: LogFrame): Promise<boolean> => {
       // Redacted like every other response body. The one-shot read goes
@@ -1300,7 +1250,7 @@ async function streamLogs(
 
     frames: for await (const frame of frames) {
       if (res.destroyed) break;
-      for (const line of lines(frame)) {
+      for (const line of lines.push(frame)) {
         if (!(await send(line))) break frames;
       }
     }
@@ -1309,7 +1259,7 @@ async function streamLogs(
     // last word, and goes out before the end is announced. Said rather than
     // left silent, or the browser reconnects into a loop.
     if (!res.destroyed) {
-      for (const line of remainder()) {
+      for (const line of lines.flush()) {
         if (!(await send(line))) break;
       }
     }
@@ -1318,26 +1268,28 @@ async function streamLogs(
       res.end();
     }
   } catch (cause) {
-    const failure = describeStreamFailure(cause);
-    deps.log(`log stream ${instance ?? 'default instance'}/${id}: ${failure.error}`);
-    // Nothing to tell a socket that has gone, and writing to it throws.
+    // Nobody left to tell, and how a followed log ordinarily ends: the browser
+    // closed it, which aborts the read this is catching.
     if (res.destroyed) return;
+    const name = `log stream ${instance ?? 'default instance'}/${id}`;
     if (res.headersSent && stoppedBecause !== undefined) {
       // The plugin ending its own streams is not a failure the viewer should
       // offer to retry: the plugin is stopping, and a retry would reconnect
       // into a 503. Announced as the end it is, with the reason.
+      deps.log(`${name}: ${stoppedBecause}`);
       res.write(`event: end\ndata: ${JSON.stringify({ reason: stoppedBecause })}\n\n`);
       res.end();
-    } else if (res.headersSent) {
+      return;
+    }
+    const { status, body, log } = describeFailure(cause);
+    deps.log(`${name}: ${log}`);
+    if (res.headersSent) {
       // Mid-stream: the status is long gone, so the failure travels as an
-      // event the browser can show beside the lines it already has. Redacted
-      // like the data lines above: these messages interpolate what Portainer
-      // and the guards said, and one route masking a token while the other
-      // does not is the same leak.
-      res.write(`event: error\ndata: ${JSON.stringify(redactValue(failure))}\n\n`);
+      // event the browser can show beside the lines it already has.
+      res.write(`event: error\ndata: ${JSON.stringify(redactValue(body))}\n\n`);
       res.end();
     } else {
-      res.status(failure.status).json(redactValue({ error: failure.error, hint: failure.hint }));
+      res.status(status).json(redactValue(body));
     }
   } finally {
     if (keepalive) clearInterval(keepalive);
@@ -1369,28 +1321,44 @@ function drained(res: Response, signal: AbortSignal): Promise<void> {
   });
 }
 
-function describeStreamFailure(cause: unknown): {
-  status: number;
-  error: string;
-  hint?: string;
-} {
-  if (cause instanceof UnknownInstanceError) return { status: 404, error: cause.message };
-  // No policy guard refuses a log stream today, but this route's own 403 would
-  // otherwise fall through to the 500 below the moment one is added.
-  if (cause instanceof PolicyError) {
-    return { status: cause.status, error: cause.message, hint: cause.hint };
+/**
+ * What a failure becomes, on every route: the status and body the browser gets,
+ * and the line an operator finds in the log. The body still has to be redacted.
+ */
+function describeFailure(cause: unknown): { status: number; body: Payload; log: string } {
+  const message = messageOf(cause);
+  if (cause instanceof UnknownInstanceError) {
+    return { status: 404, body: { error: message }, log: message };
   }
-  if (cause instanceof StreamLimitError) {
-    return { status: cause.status, error: cause.message, hint: cause.hint };
+  if (
+    cause instanceof PolicyError ||
+    cause instanceof ExecTicketError ||
+    cause instanceof StreamLimitError
+  ) {
+    // Refusals are logged as well as accepted mutations: an operator whose
+    // button did nothing should find the reason in the same place.
+    return {
+      status: cause.status,
+      body: { error: message, hint: cause.hint },
+      log: `refused — ${message}`,
+    };
   }
   if (cause instanceof PortainerError) {
-    return { status: cause.facadeStatus, error: cause.message, hint: cause.hint };
+    return {
+      status: cause.facadeStatus,
+      body: {
+        error: withoutHint(cause),
+        portainerStatus: cause.status,
+        hint: cause.hint,
+        // What Portainer said, already redacted and capped by PortainerError.
+        // Without it the panel can only ever show this plugin's paraphrase of a
+        // failure Portainer explained.
+        ...(cause.body ? { detail: cause.body } : {}),
+      },
+      log: cause.body ? `${message} — ${cause.body}` : message,
+    };
   }
-  // An abort is how this stream is supposed to end, not a failure to report.
-  if (cause instanceof Error && cause.name === 'AbortError') {
-    return { status: 200, error: 'stream closed' };
-  }
-  return { status: 500, error: cause instanceof Error ? cause.message : String(cause) };
+  return { status: 500, body: { error: message }, log: message };
 }
 
 /**
@@ -1464,31 +1432,10 @@ async function recreateContainer(
  * dropped service keep running was left to wonder which of them was wrong.
  */
 async function pruneWarning(client: PortainerClient): Promise<string | undefined> {
-  const capabilities = await client.capabilities().catch(() => undefined);
-  if (!capabilities || capabilities.swarm) return undefined;
-  const version = parseVersion(capabilities.portainerVersion);
-  if (!version || compareVersions(version, [2, 42, 0]) >= 0) return undefined;
-  return `Portainer ${capabilities.portainerVersion} ignores prune on a compose stack; services the file no longer names keep running until Portainer 2.42 or newer`;
-}
-
-/** `2.27.9` as numbers, or nothing for a version that does not read as one. */
-function parseVersion(value: string | undefined): number[] | undefined {
-  const match = /^v?(\d+)\.(\d+)(?:\.(\d+))?/.exec(value ?? '');
-  if (!match) return undefined;
-  return [Number(match[1]), Number(match[2]), Number(match[3] ?? '0')];
-}
-
-/**
- * Orders two version tuples: negative when the left is older, positive when it
- * is newer, zero when they are the same release. A missing segment counts as
- * zero, so `2.42` and `2.42.0` compare equal.
- */
-function compareVersions(left: number[], right: number[]): number {
-  for (let index = 0; index < Math.max(left.length, right.length); index += 1) {
-    const difference = (left[index] ?? 0) - (right[index] ?? 0);
-    if (difference !== 0) return difference;
-  }
-  return 0;
+  if (!(await client.olderThan(2, 42))) return undefined;
+  const { swarm, portainerVersion } = await client.capabilities();
+  if (swarm) return undefined;
+  return `Portainer ${portainerVersion} ignores prune on a compose stack; services the file no longer names keep running until Portainer 2.42 or newer`;
 }
 
 /** The stack id in the path, or a 400 that says what was wrong with it. */
@@ -1749,6 +1696,15 @@ function readAuthentication(
       'send both, or a token as the password on its own',
     );
   }
+  // What the list of stacks shows in its place, copied from there.
+  if (password === MASK) {
+    throw badRequest(
+      method,
+      path,
+      `the repository password is ${MASK}, which stands in for one`,
+      'send the password itself, or neither to use the one stored with the stack',
+    );
+  }
   return { username, password };
 }
 
@@ -1872,14 +1828,6 @@ function readTerminalSize(payload: Record<string, unknown>): { cols: number; row
 }
 
 /**
- * The stack version of the footgun guard.
- *
- * Container self-protection catches "stop this container"; this catches "stop
- * the stack that contains it", which is the same outcome reached by naming
- * something else. The stack's containers are read including stopped ones: a
- * Signal K that is currently down is still what the operator would lose.
- */
-/**
  * Refuses a new stack whose name is the compose project Signal K runs under.
  *
  * The id-based guard cannot help here: the stack does not exist yet. What
@@ -1895,10 +1843,7 @@ async function requireStackNameNotSelf(
   if (!self.identified) return;
 
   const containers = await client.docker.listContainers(true);
-  const mine = containers.find((container) => isSelfContainer(self, container.Id));
-  const owner = mine ? stackOfContainer(mine) : undefined;
-  if (!owner) return;
-  if (owner.trim().toLowerCase() !== name.trim().toLowerCase()) return;
+  if (!stackHoldsSelf(name, self, containers)) return;
 
   throw new PolicyError(
     `Refusing to create a stack named ${name}, which is the compose project the container running Signal K belongs to`,
@@ -1906,6 +1851,14 @@ async function requireStackNameNotSelf(
   );
 }
 
+/**
+ * The stack version of the footgun guard.
+ *
+ * Container self-protection catches "stop this container"; this catches "stop
+ * the stack that contains it", which is the same outcome reached by naming
+ * something else. The stack's containers are read including stopped ones: a
+ * Signal K that is currently down is still what the operator would lose.
+ */
 async function requireStackNotSelf(
   deps: FacadeDeps,
   client: PortainerClient,
@@ -1922,7 +1875,7 @@ async function requireStackNotSelf(
   if (!stack) return;
 
   const containers = await client.docker.listContainers(true);
-  if (stackHoldsSelf(stack.Name, self.id ?? self.shortId, containers)) {
+  if (stackHoldsSelf(stack.Name, self, containers)) {
     throw new PolicyError(
       `Refusing to ${action} stack ${stack.Name}, which contains the container running Signal K`,
       'this would stop the plugin issuing the request; enable "Allow managing the Signal K container itself" if you really mean to',
@@ -2065,43 +2018,9 @@ function handle(deps: FacadeDeps, handler: RegistryHandler) {
     try {
       res.json(redactValue(await handler(req, registry)));
     } catch (cause) {
-      if (cause instanceof UnknownInstanceError) {
-        res.status(404).json(redactValue({ error: cause.message }));
-        return;
-      }
-      if (cause instanceof PolicyError || cause instanceof ExecTicketError) {
-        // Refusals are logged as well as accepted mutations: an operator whose
-        // button did nothing should find the reason in the same place.
-        deps.log(`${req.method} ${req.path}: refused — ${cause.message}`);
-        // Redacted like every other branch: these messages interpolate
-        // upstream data — a stack name, a container reference — and a refusal
-        // was the one answer that reached the browser unmasked.
-        res.status(cause.status).json(redactValue({ error: cause.message, hint: cause.hint }));
-        return;
-      }
-      if (cause instanceof PortainerError) {
-        // Portainer's own words about the failure go in the log line too: they
-        // are the difference between "failed with 400" and knowing which field
-        // it objected to.
-        deps.log(
-          `${req.method} ${req.path}: ${cause.message}${cause.body ? ` — ${cause.body}` : ''}`,
-        );
-        res.status(cause.facadeStatus).json(
-          redactValue({
-            error: withoutHint(cause),
-            portainerStatus: cause.status,
-            hint: cause.hint,
-            // What Portainer said, already redacted and capped at 500 chars by
-            // PortainerError. Without it the panel can only ever show this
-            // plugin's paraphrase of a failure Portainer explained.
-            ...(cause.body ? { detail: cause.body } : {}),
-          }),
-        );
-        return;
-      }
-      const message = cause instanceof Error ? cause.message : String(cause);
-      deps.log(`${req.method} ${req.path}: ${message}`);
-      res.status(500).json(redactValue({ error: message }));
+      const { status, body, log } = describeFailure(cause);
+      deps.log(`${req.method} ${req.path}: ${log}`);
+      res.status(status).json(redactValue(body));
     }
   };
 
@@ -2110,8 +2029,7 @@ function handle(deps: FacadeDeps, handler: RegistryHandler) {
     // catch is the response itself having failed — the socket is gone and
     // there is nowhere left to send a status. The log is all that is left.
     respond(req, res).catch((cause: unknown) => {
-      const message = cause instanceof Error ? cause.message : String(cause);
-      deps.log(`${req.method} ${req.path}: unanswered — ${message}`);
+      deps.log(`${req.method} ${req.path}: unanswered — ${messageOf(cause)}`);
     });
   };
 }

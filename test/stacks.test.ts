@@ -197,35 +197,72 @@ describe('PortainerClient stack writes', () => {
     expect(pendingPaths(agent)).toContain('/api/stacks/5?endpointId=1');
   });
 
-  it('reports that an update took the stack’s auto-update with it', async () => {
-    const pool = agent.get(BASE_URL);
-    pool
-      .intercept({ path: '/api/endpoints?excludeSnapshots=true', method: 'GET' })
-      .reply(200, [fixtures.localEnvironment]);
-    const held = { ...fixtures.stacks[0], AutoUpdate: { Webhook: 'abc-123' } };
-    pool.intercept({ path: '/api/stacks', method: 'GET' }).reply(200, [held]);
-    // The update reads the stack itself for the environment it echoes back, so
-    // that is where the auto-update it is about to lose is read from too.
-    pool.intercept({ path: '/api/stacks/3', method: 'GET' }).reply(200, held);
-    pool.intercept({ path: '/api/stacks/3?endpointId=1', method: 'PUT' }).reply(200, {});
+  /**
+   * From 2.42 Portainer answers a deploy at once and does the work afterwards,
+   * so what happened is only known by asking until it settles.
+   */
+  describe('a deploy that runs in the background', () => {
+    const DEPLOYING = { ...fixtures.stacks[0], Status: 3 };
 
-    const client = createClient(agent);
-
-    // Portainer discards it and the request has no field that could keep it, so
-    // the only honest thing left is to say so.
-    await expect(client.updateStack(3, { content: 'services:\n' })).resolves.toEqual({
-      autoUpdateRemoved: true,
+    beforeEach(() => {
+      // The two seconds between polls, taken out without touching the budgets.
+      const real = setTimeout;
+      jest
+        .spyOn(global, 'setTimeout')
+        .mockImplementation((run: () => void, ms?: number) => real(run, ms === 2_000 ? 0 : ms));
     });
-  });
 
-  it('says nothing about auto-update for a stack that had none', async () => {
-    const pool = withStacks();
-    pool.intercept({ path: '/api/stacks/3?endpointId=1', method: 'PUT' }).reply(200, {});
+    afterEach(() => {
+      jest.restoreAllMocks();
+    });
 
-    const client = createClient(agent);
+    const deploying = () => {
+      const pool = withStacks();
+      pool.intercept({ path: '/api/stacks/3?endpointId=1', method: 'PUT' }).reply(200, DEPLOYING);
+      return pool;
+    };
+    const poll = (pool: ReturnType<typeof deploying>) =>
+      pool.intercept({ path: '/api/stacks/3', method: 'GET' });
+    const deploy = (client = createClient(agent)) =>
+      client.updateStack(3, { content: 'services:\n' });
 
-    await expect(client.updateStack(3, { content: 'services:\n' })).resolves.toEqual({
-      autoUpdateRemoved: false,
+    it('is waited for, across a poll the link dropped', async () => {
+      // One lost packet used to report a deploy that was going fine as a
+      // Portainer that could not be reached.
+      const pool = deploying();
+      poll(pool).replyWithError(new Error('ECONNRESET'));
+      poll(pool).reply(200, { ...DEPLOYING, Status: 1 });
+
+      await expect(deploy()).resolves.toBeUndefined();
+      expect(pendingPaths(agent)).not.toContain('/api/stacks/3');
+    });
+
+    it('stops asking a Portainer that has gone', async () => {
+      const pool = deploying();
+      poll(pool).replyWithError(new Error('ECONNREFUSED')).persist();
+
+      await expect(deploy()).rejects.toMatchObject({ status: 0 });
+    });
+
+    it('reports a failure in Portainer’s words, and forgets the list from while it ran', async () => {
+      const pool = deploying();
+      const client = createClient(agent);
+      poll(pool).reply(200, async () => {
+        // The panel's own poll, landing mid-deploy and caching what it saw.
+        await client.listStacks();
+        return JSON.stringify({
+          ...DEPLOYING,
+          Status: 4,
+          DeploymentStatus: [{ Message: 'manifest unknown' }],
+        });
+      });
+      pool.intercept({ path: '/api/stacks', method: 'GET' }).reply(200, [DEPLOYING]);
+      pool
+        .intercept({ path: '/api/stacks', method: 'GET' })
+        .reply(200, [{ ...DEPLOYING, Status: 4 }]);
+
+      await expect(deploy(client)).rejects.toThrow('manifest unknown');
+      expect((await client.listStacks())[0]?.Status).toBe(4);
     });
   });
 
@@ -355,6 +392,42 @@ describe('PortainerClient stack writes', () => {
       expect(state.interval).toBeUndefined();
     });
 
+    it('mints one for a stack that only polls, whose webhook is an empty string', async () => {
+      // Portainer's field has no omitempty. Read as "it has one", the request
+      // carried a blank webhook and the box was ticked over nothing.
+      const pool = withGitStack({ AutoUpdate: { Interval: '30m', Webhook: '' } });
+      const sent = capture(pool);
+
+      const state = await createClient(agent).stackAutoUpdate(5, { webhook: true });
+
+      expect(state.webhook).toMatch(/^[0-9a-f-]{36}$/);
+      expect((sent.body?.AutoUpdate as Record<string, unknown>).Webhook).toBe(state.webhook);
+    });
+
+    it.each([
+      ['2.43.0', { interval: '30m' }, false],
+      ['2.44.0', { interval: '30m' }, true],
+      // Turning it off is what an operator reaches for when a stack keeps
+      // redeploying itself, so it matters most that this one is not silent.
+      ['2.45.6', {}, true],
+      ['2.45.6', { webhook: true }, true],
+    ])('says on Portainer %s when %j does not reach the schedule', async (version, ask, says) => {
+      // From 2.44 the repository's Source holds the schedule. The stack's own
+      // interval is stored, reported back, and never read.
+      const pool = withGitStack({ AutoUpdate: { Interval: '5m', Webhook: '' } });
+      capture(pool);
+      pool
+        .intercept({ path: '/api/endpoints/1/docker/info', method: 'GET' })
+        .reply(200, fixtures.standaloneInfo);
+      pool
+        .intercept({ path: '/api/system/status', method: 'GET' })
+        .reply(200, { Version: version });
+
+      const state = await createClient(agent).stackAutoUpdate(5, ask);
+
+      expect(state.pollsElsewhere).toBe(says);
+    });
+
     it('keeps a webhook the stack already has rather than reissuing it', async () => {
       // The URL is already configured wherever it fires from. Turning polling
       // on as well is no reason to break it.
@@ -374,7 +447,12 @@ describe('PortainerClient stack writes', () => {
         ForceUpdate: false,
         ForcePullImage: true,
       });
-      expect(state).toEqual({ interval: '2h', webhook: held, pullImage: true, force: false });
+      expect(state).toMatchObject({
+        interval: '2h',
+        webhook: held,
+        pullImage: true,
+        force: false,
+      });
     });
 
     it('turns auto-update off with a null, which is what the route reads', async () => {
@@ -386,7 +464,7 @@ describe('PortainerClient stack writes', () => {
       // Not an empty object: Portainer refuses a record carrying neither a
       // webhook nor an interval, and null is what it reads as "none".
       expect(sent.body?.AutoUpdate).toBeNull();
-      expect(state).toEqual({ pullImage: false, force: false });
+      expect(state).toEqual({ pullImage: false, force: false, pollsElsewhere: false });
     });
 
     it('refuses a stack that has no repository, rather than passing it on', async () => {
@@ -482,7 +560,7 @@ describe('PortainerClient stack writes', () => {
       const state = await createClient(agent).stackAutoUpdate(5, { pullImage: true, force: true });
 
       expect(sent.body?.AutoUpdate).toBeNull();
-      expect(state).toEqual({ pullImage: false, force: false });
+      expect(state).toEqual({ pullImage: false, force: false, pollsElsewhere: false });
     });
 
     it('takes the compound durations Go writes', async () => {
@@ -722,9 +800,7 @@ describe('PortainerClient stack writes', () => {
 
     const client = createClient(agent, { timeoutMs: 50 });
 
-    await expect(client.updateStack(3, { content: 'services:\n' })).resolves.toEqual({
-      autoUpdateRemoved: false,
-    });
+    await expect(client.updateStack(3, { content: 'services:\n' })).resolves.toBeUndefined();
   });
 
   it('still gives up on a write that outlives the write budget', async () => {

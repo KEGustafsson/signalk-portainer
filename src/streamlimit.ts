@@ -14,7 +14,7 @@ export interface StreamLimits {
   perTarget: number;
 }
 
-export const DEFAULT_STREAM_LIMITS: StreamLimits = { total: 8, perTarget: 3 };
+const DEFAULT_STREAM_LIMITS: StreamLimits = { total: 8, perTarget: 3 };
 
 export class StreamLimitError extends Error {
   readonly status = 429;
@@ -36,7 +36,11 @@ export class StreamLimiter {
   private readonly open = new Map<string, number>();
   private total = 0;
 
-  constructor(private readonly limits: StreamLimits = DEFAULT_STREAM_LIMITS) {}
+  constructor(
+    private readonly limits: StreamLimits = DEFAULT_STREAM_LIMITS,
+    /** What is being counted, as the refusal names it. */
+    private readonly what = 'log streams',
+  ) {}
 
   get openCount(): number {
     return this.total;
@@ -46,14 +50,14 @@ export class StreamLimiter {
   acquire(target: string): () => void {
     if (this.total >= this.limits.total) {
       throw new StreamLimitError(
-        `Too many log streams are open (${this.limits.total})`,
+        `Too many ${this.what} are open (${this.limits.total})`,
         'close a log view elsewhere, or wait for one to end',
       );
     }
     const current = this.open.get(target) ?? 0;
     if (current >= this.limits.perTarget) {
       throw new StreamLimitError(
-        `Too many log streams are open for this container (${this.limits.perTarget})`,
+        `Too many ${this.what} are open for this container (${this.limits.perTarget})`,
         'close one of the views already following this container',
       );
     }

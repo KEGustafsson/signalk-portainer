@@ -1,5 +1,6 @@
 import type { InstanceSnapshot } from './deltas';
 import { assignKeys, joinPath, matchesContainerRef, normalizeSegment } from './paths';
+import type { DockerContainer } from './types';
 
 /**
  * Containers that are supposed to be running, and the Signal K alarms raised
@@ -86,24 +87,29 @@ export class Watchdog {
     private readonly entries: readonly WatchEntry[],
   ) {}
 
-  /** True when nothing is being watched, so the poller can skip the work. */
-  get idle(): boolean {
-    return this.entries.length === 0;
-  }
-
-  /**
-   * The notifications this poll changes. Only transitions are returned: an
-   * alarm that is already raised does not need raising again every 30 seconds,
-   * and Signal K keeps the last value for clients that connect later.
-   */
   /** Consecutive failed polls per instance, so a blip does not alarm. */
   private readonly misses = new Map<string, number>();
-  /** Consecutive polls each watched container was seen not running. */
+  /** Consecutive polls each path's container was seen not running. */
   private readonly downPolls = new Map<string, number>();
 
-  evaluate(instance: string, snapshot: InstanceSnapshot): Notification[] {
+  /**
+   * The notifications this read changes. Only transitions are returned: an
+   * alarm that is already raised does not need raising again every 30 seconds,
+   * and Signal K keeps the last value for clients that connect later.
+   *
+   * An `early` read is one an event asked for between polls. It sees what is
+   * wrong like any other, but does not count towards the polls something is
+   * given to resolve itself: any container's event causes one, so two of them
+   * half a second apart would spend the whole of a grace meant to be an interval.
+   */
+  evaluate(instance: string, snapshot: InstanceSnapshot, early = false): Notification[] {
     const watched = this.entries.filter((entry) => entry.instance === instance);
     const notifications: Notification[] = [];
+    const count = (tally: Map<string, number>, key: string): number => {
+      const total = (tally.get(key) ?? 0) + (early ? 0 : 1);
+      tally.set(key, total);
+      return total;
+    };
 
     const statusPath = joinPath('notifications', this.prefix, instance, 'status');
     if (!snapshot.reachable) {
@@ -116,9 +122,7 @@ export class Watchdog {
       // link fails a poll now and then; alarming on one dropped packet would
       // sound the chartplotter through the night, and an operator who is woken
       // by a false alarm learns to ignore the channel that raised it.
-      const misses = (this.misses.get(instance) ?? 0) + 1;
-      this.misses.set(instance, misses);
-      if (misses < UNREACHABLE_POLLS) return notifications;
+      if (count(this.misses, instance) < UNREACHABLE_POLLS) return notifications;
 
       this.push(
         notifications,
@@ -136,18 +140,35 @@ export class Watchdog {
     if (watched.length === 0) return notifications;
 
     const keys = assignKeys(snapshot.containers);
+    const keyOf = (container: DockerContainer): string => keys.get(container.Id)?.key ?? '';
+    const spoken = new Set<string>();
 
-    for (const entry of watched) {
-      const found = snapshot.containers.find((container) =>
-        matchesContainerRef(container, keys.get(container.Id)?.key ?? '', entry.container),
+    const looked = watched.map((entry) => {
+      const named = snapshot.containers.filter((container) =>
+        matchesContainerRef(container, keyOf(container), entry.container),
       );
+      // One that has been replaced, and is still there, can answer to this by its
+      // name. The one whose path it is goes first, then any that has a path.
+      const found =
+        named.find((container) => keyOf(container) === normalizeSegment(entry.container)) ??
+        named.find(keyOf) ??
+        named[0];
+      return { entry, found, resolved: found && keyOf(found) };
+    });
+    // Those whose container has a path first. An id outlives the container it
+    // named, or names one that has been replaced and is only waiting to be
+    // removed, and a watch still holding it would otherwise claim the path of the
+    // container that took its place, and speak over the watch that can see it.
+    looked.sort((a, b) => Number(!a.resolved) - Number(!b.resolved));
+    /** Paths a watch has moved off, and which one. */
+    const left = new Map<string, string>();
 
+    for (const { entry, found, resolved } of looked) {
       // While the container exists its own key names the path, so the alarm
       // sits beside the container's data paths. While it does not, the last
       // path used is kept — and the configured name only when there is none.
       const identity = `${entry.instance}/${entry.container}`;
       const previous = this.paths.get(identity);
-      const resolved = found ? keys.get(found.Id)?.key : undefined;
       const path = resolved
         ? joinPath('notifications', this.prefix, instance, 'containers', resolved)
         : (previous ??
@@ -159,19 +180,12 @@ export class Watchdog {
             normalizeSegment(entry.container),
           ));
 
-      // The watch moved paths — clear the one being abandoned, or its alarm
-      // stands forever with nothing left to take it down.
-      if (previous && previous !== path) {
-        this.push(
-          notifications,
-          previous,
-          'normal',
-          `Container ${entry.container} is now reported under a different key`,
-        );
-        this.states.delete(previous);
-        this.published.delete(previous);
-      }
+      if (previous && previous !== path) left.set(previous, entry.container);
       this.paths.set(identity, path);
+      // Two entries can name one container, by name and by id. Both writing its
+      // path, in their own words, re-sent the alarm on every read.
+      if (spoken.has(path)) continue;
+      spoken.add(path);
 
       // Running, and not failing its own health check. Docker keeps a
       // container whose healthcheck fails in the running state — the process
@@ -179,7 +193,7 @@ export class Watchdog {
       // hung AIS logger this watchdog exists to catch.
       const unhealthy = found ? /\(unhealthy\)/i.test(found.Status ?? '') : false;
       if (found && found.State === 'running' && !unhealthy) {
-        this.downPolls.delete(identity);
+        this.downPolls.delete(path);
         this.push(notifications, path, 'normal', `Container ${entry.container} is running`);
         continue;
       }
@@ -187,8 +201,7 @@ export class Watchdog {
       // A state a container passes through, or an absence a recreate
       // explains, is given one more poll to resolve itself. Everything else
       // is alarmed at once.
-      const down = (this.downPolls.get(identity) ?? 0) + 1;
-      this.downPolls.set(identity, down);
+      const down = count(this.downPolls, path);
       const transient = !found || TRANSIENT_STATES.includes(found.State);
       if (transient && down < CONTAINER_DOWN_POLLS) continue;
 
@@ -217,6 +230,21 @@ export class Watchdog {
           found.State === 'paused' ? ['visual'] : undefined,
         );
       }
+    }
+
+    // Clear what no watch reports on any more, or its alarm stands forever with
+    // nothing left to take it down.
+    for (const [path, container] of left) {
+      if (spoken.has(path)) continue;
+      this.push(
+        notifications,
+        path,
+        'normal',
+        `Container ${container} is now reported under a different key`,
+      );
+      this.states.delete(path);
+      this.published.delete(path);
+      this.downPolls.delete(path);
     }
 
     return notifications;

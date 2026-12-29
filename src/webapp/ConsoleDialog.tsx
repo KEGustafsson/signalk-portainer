@@ -1,7 +1,7 @@
 import type { ReactElement } from 'react';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { DockerContainer } from '../types';
-import { ApiError, apiSend } from './api';
+import { ApiError, apiSend, asApiError, isAbort } from './api';
 import {
   DEFAULT_SHELL,
   SHELL_CHOICES,
@@ -11,9 +11,16 @@ import {
   socketUrl,
 } from './consolesession';
 import { browserSocket, type ConsoleSocket, type SocketFactory } from './consolesocket';
-import { useDialogFocus } from './dialogfocus';
+import { Dialog } from './Dialog';
 import { containerName, shortId } from './format';
-import { lazyTerminal, type Terminal, type TerminalFactory, type TerminalSize } from './terminal';
+import { Banner, Failure } from './Outcome';
+import {
+  isBreakOut,
+  lazyTerminal,
+  type Terminal,
+  type TerminalFactory,
+  type TerminalSize,
+} from './terminal';
 
 /**
  * A shell in a container.
@@ -79,27 +86,18 @@ export function ConsoleDialog({
   const name = containerName(container.Names);
   const id = container.Id;
 
-  // Focus starts on Close, stays inside the dialog, and goes back to the row
-  // that opened it when the shell ends.
-  const dialogRef = useDialogFocus(closeRef);
-
   useEffect(() => {
     const onKey = (event: KeyboardEvent): void => {
-      // Escape belongs to the shell once it is running — it is half of every
-      // arrow key — so it only closes the dialog while there is no shell.
-      if (event.key === 'Escape' && phase.kind !== 'open') onClose();
-      // Ctrl+] is the break-out key telnet and `docker attach` already use, and
-      // it is the only way back to Close once a shell is running: xterm keeps
-      // Tab, and Escape belongs to the shell. Without it the terminal is a
-      // keyboard trap, and the shell nobody can leave is a root one.
-      if (event.key === ']' && event.ctrlKey) {
-        event.preventDefault();
-        closeRef.current?.focus();
-      }
+      // The only way back to Close once a shell is running: xterm keeps Tab, and
+      // Escape belongs to the shell. Without it the terminal is a keyboard trap,
+      // and the shell nobody can leave is a root one.
+      if (!isBreakOut(event)) return;
+      event.preventDefault();
+      closeRef.current?.focus();
     };
     document.addEventListener('keydown', onKey);
     return () => document.removeEventListener('keydown', onKey);
-  }, [onClose, phase.kind]);
+  }, []);
 
   useEffect(() => {
     const element = host.current;
@@ -182,8 +180,7 @@ export function ConsoleDialog({
         });
       } catch (cause) {
         // A cancelled request is this effect being replaced, not a failure.
-        if (cause instanceof Error && cause.name === 'AbortError') return;
-        if (!live) return;
+        if (isAbort(cause) || !live) return;
         setPhase({ kind: 'failed', error: asApiError(cause) });
       }
     })();
@@ -206,103 +203,87 @@ export function ConsoleDialog({
   const running = phase.kind === 'open';
 
   return (
-    <div
-      className="modal d-block"
-      role="dialog"
-      aria-modal="true"
-      aria-labelledby="portainer-console-title"
-      ref={dialogRef}
-      style={{ background: 'rgba(0,0,0,0.5)' }}
+    <Dialog
+      title={`Console — ${name}`}
+      subtitle={shortId(container.Id)}
+      wide
+      initialFocus={closeRef}
+      // Escape belongs to the shell once it is running — it is half of every
+      // arrow key — so it only closes the dialog while there is no shell.
+      onEscape={() => {
+        if (!running) onClose();
+      }}
+      footer={
+        <button type="button" className="btn btn-secondary" ref={closeRef} onClick={onClose}>
+          Close
+        </button>
+      }
     >
-      <div className="modal-dialog modal-xl modal-dialog-centered">
-        <div className="modal-content">
-          <div className="modal-header">
-            <h5 className="modal-title" id="portainer-console-title">
-              Console — {name}
-            </h5>
-            <span className="text-muted small ms-2">{shortId(container.Id)}</span>
-          </div>
-
-          <div className="modal-body">
-            <div className="d-flex flex-wrap align-items-center gap-3 mb-2">
-              <div className="d-flex align-items-center gap-1">
-                <label
-                  className="form-label mb-0 small text-muted"
-                  htmlFor="portainer-console-shell"
-                >
-                  Shell
-                </label>
-                <select
-                  id="portainer-console-shell"
-                  className="form-select form-select-sm w-auto"
-                  value={shell}
-                  disabled={running}
-                  title={running ? 'Close this shell before opening a different one' : undefined}
-                  onChange={(event) => setShell(event.target.value)}
-                >
-                  {SHELL_CHOICES.map((choice) => (
-                    <option key={choice.label} value={choice.label}>
-                      {choice.label}
-                    </option>
-                  ))}
-                </select>
-              </div>
-
-              <span className="small text-muted ms-auto">{describe(phase)}</span>
-            </div>
-
-            {phase.kind === 'failed' ? (
-              <div className="alert alert-danger py-2" role="alert">
-                <div className="d-flex justify-content-between align-items-start">
-                  <div>
-                    <div>{phase.error.message}</div>
-                    {phase.error.hint ? <div className="small mt-1">{phase.error.hint}</div> : null}
-                  </div>
-                  <button type="button" className="btn btn-sm btn-outline-danger" onClick={restart}>
-                    Retry
-                  </button>
-                </div>
-              </div>
-            ) : null}
-
-            {phase.kind === 'ended' ? (
-              <div className="alert alert-secondary py-2" role="status">
-                <div className="d-flex justify-content-between align-items-start">
-                  <div>{phase.message}</div>
-                  <button
-                    type="button"
-                    className="btn btn-sm btn-outline-secondary"
-                    onClick={restart}
-                  >
-                    New shell
-                  </button>
-                </div>
-              </div>
-            ) : null}
-
-            <div
-              className="border rounded p-2"
-              style={{ height: '60vh', overflow: 'hidden', background: '#101418' }}
-              ref={host}
-              role="group"
-              aria-label={`Console for ${name}`}
-            />
-
-            <div className="form-text mt-2">
-              Anything typed here runs inside the container as the user its image runs as. The shell
-              ends when this dialog is closed, and after fifteen minutes with nothing typed. Press
-              Ctrl+] to leave the terminal without a mouse.
-            </div>
-          </div>
-
-          <div className="modal-footer">
-            <button type="button" className="btn btn-secondary" ref={closeRef} onClick={onClose}>
-              Close
-            </button>
-          </div>
+      <div className="d-flex flex-wrap align-items-center gap-3 mb-2">
+        <div className="d-flex align-items-center gap-1">
+          <label className="form-label mb-0 small text-muted" htmlFor="portainer-console-shell">
+            Shell
+          </label>
+          <select
+            id="portainer-console-shell"
+            className="form-select form-select-sm w-auto"
+            value={shell}
+            disabled={running}
+            title={running ? 'Close this shell before opening a different one' : undefined}
+            onChange={(event) => setShell(event.target.value)}
+          >
+            {SHELL_CHOICES.map((choice) => (
+              <option key={choice.label} value={choice.label}>
+                {choice.label}
+              </option>
+            ))}
+          </select>
         </div>
+
+        <span className="small text-muted ms-auto">{describe(phase)}</span>
       </div>
-    </div>
+
+      {phase.kind === 'failed' ? (
+        <Banner
+          kind="danger"
+          action={
+            <button type="button" className="btn btn-sm btn-outline-danger" onClick={restart}>
+              Retry
+            </button>
+          }
+        >
+          <Failure error={phase.error} />
+        </Banner>
+      ) : null}
+
+      {phase.kind === 'ended' ? (
+        <Banner
+          kind="secondary"
+          role="status"
+          action={
+            <button type="button" className="btn btn-sm btn-outline-secondary" onClick={restart}>
+              New shell
+            </button>
+          }
+        >
+          {phase.message}
+        </Banner>
+      ) : null}
+
+      <div
+        className="border rounded p-2"
+        style={{ height: '60vh', overflow: 'hidden', background: '#101418' }}
+        ref={host}
+        role="group"
+        aria-label={`Console for ${name}`}
+      />
+
+      <div className="form-text mt-2">
+        Anything typed here runs inside the container as the user its image runs as. The shell ends
+        when this dialog is closed, and after fifteen minutes with nothing typed. Press Ctrl+] to
+        leave the terminal without a mouse.
+      </div>
+    </Dialog>
   );
 }
 
@@ -342,9 +323,4 @@ function describe(phase: Phase): string {
     default:
       return 'Could not open a shell';
   }
-}
-
-function asApiError(cause: unknown): ApiError {
-  if (cause instanceof ApiError) return cause;
-  return new ApiError(0, cause instanceof Error ? cause.message : String(cause));
 }

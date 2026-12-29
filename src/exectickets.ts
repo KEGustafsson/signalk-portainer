@@ -75,7 +75,7 @@ export class ExecTickets {
     private readonly random: () => string = () => randomBytes(32).toString('hex'),
   ) {}
 
-  /** A ticket for this grant. Valid once, and only for a moment. */
+  /** A ticket for this grant, reserved and filled in one step; for tests. */
   mint(grant: ExecGrant): string {
     return this.reserve().commit(grant);
   }
@@ -128,7 +128,7 @@ export class ExecTickets {
     return held.grant;
   }
 
-  /** How many tickets are outstanding; for tests and for the health report. */
+  /** How many tickets are outstanding; for tests. */
   get outstanding(): number {
     this.expire();
     return this.issued.size;

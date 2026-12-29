@@ -12,6 +12,7 @@ import { ExecTickets } from './exectickets';
 import { openConsole, type ConsoleServer } from './console';
 import { ConsoleSessions } from './consolesessions';
 import { registerRoutes, type FacadeHandle } from './facade';
+import { messageOf } from './errors';
 import { ContainerEvents } from './events';
 import { DeltaPoller, type InstanceHealth, type KeyedContainer } from './poller';
 import { PutHandlers, replaceKnownContainers } from './put';
@@ -37,14 +38,14 @@ const plugin = (app: SignalKApp): SignalKPlugin => {
   let events: ContainerEvents | undefined;
   /** Containers seen on the last poll, keyed by "<instance>/<key>", for PUT. */
   let seen = new Map<string, KeyedContainer>();
+  // The router is registered once, for the life of the server. This is how a
+  // stop() reaches what it left running.
+  let facade: FacadeHandle | undefined;
   /**
    * Console authorisations, and the socket endpoint that redeems them. Both
    * absent when the server is too old to let a plugin serve a WebSocket, and
    * the console is then not offered rather than half-offered.
    */
-  // The router is registered once, for the life of the server. This is how a
-  // stop() reaches what it left running.
-  let facade: FacadeHandle | undefined;
   let tickets: ExecTickets | undefined;
   let sessions: ConsoleSessions | undefined;
   let consoleServer: ConsoleServer | undefined;
@@ -97,17 +98,26 @@ const plugin = (app: SignalKApp): SignalKPlugin => {
 
   // Redaction happens once, here, so no host callback can ever receive a raw
   // message: setPluginStatus/setPluginError persist their text in the server.
-  const setStatus = (message: string): void => {
+  //
+  // Nor twice: a probe that goes on failing is asked again on every poll, and an
+  // operator learns to ignore a channel that repeats itself.
+  let said: string | undefined;
+  const say = (message: string, publish: (safe: string) => void): void => {
     const safe = redactText(withProblems(message));
-    app.setPluginStatus(safe);
-    app.debug(safe);
+    if (safe === said) return;
+    said = safe;
+    publish(safe);
   };
-
-  const setError = (message: string): void => {
-    const safe = redactText(withProblems(message));
-    app.setPluginError(safe);
-    app.error(safe);
-  };
+  const setStatus = (message: string): void =>
+    say(message, (safe) => {
+      app.setPluginStatus(safe);
+      app.debug(safe);
+    });
+  const setError = (message: string): void =>
+    say(message, (safe) => {
+      app.setPluginError(safe);
+      app.error(safe);
+    });
 
   /**
    * The status line, kept current by the poller.
@@ -168,13 +178,17 @@ const plugin = (app: SignalKApp): SignalKPlugin => {
         setStatus(`Connected: ${detail}`);
         return;
       }
+      // The poll and this probe can disagree: a list was read, `docker/info` was
+      // not. Forgetting what the poll last said has the next one speak again,
+      // or this error would outlive its cause until the next real outage.
+      lastHealth = undefined;
       const failed = health.filter((instance) => !instance.reachable);
       const detail = failed.map((i) => `${i.name}: ${i.error ?? 'unreachable'}`).join('; ');
       if (up.length === 0) setError(`No Portainer instance reachable — ${detail}`);
       else setError(`${up.length}/${health.length} instances reachable — ${detail}`);
     } catch (cause) {
       if (registry !== active) return;
-      setError(`Health check failed: ${cause instanceof Error ? cause.message : String(cause)}`);
+      setError(`Health check failed: ${messageOf(cause)}`);
     }
   };
 
@@ -184,11 +198,20 @@ const plugin = (app: SignalKApp): SignalKPlugin => {
    * themselves. Only that one field is touched.
    */
   const saveEnvironment = async (instance: string, environmentId: number): Promise<void> => {
+    // Before anything that can fail: the choice is live whether or not it can be
+    // saved, and what watches the instance has to follow it now, not when its
+    // old event stream happens to drop.
+    events?.restart(instance);
+    void poller?.refresh(instance);
     if (typeof app.savePluginOptions !== 'function') {
       throw new Error('this Signal K server cannot save plugin options');
     }
     const raw = rawOptions;
-    const entry = raw?.instances?.find((candidate) => candidate.name === instance);
+    // The row the running instance was built from: normalization trims its name
+    // and skips disabled rows, so the first one spelled this way may be parked.
+    const entry = raw?.instances?.find(
+      (candidate) => candidate?.enabled !== false && candidate?.name?.trim() === instance,
+    );
     if (!entry) {
       throw new Error(`no configured instance named "${instance}" to save against`);
     }
@@ -268,6 +291,7 @@ const plugin = (app: SignalKApp): SignalKPlugin => {
         // stale summary here is what makes the first healthy poll report
         // nothing at all.
         lastHealth = undefined;
+        said = undefined;
         configProblems = [];
         rawOptions = options;
         config = normalizeConfig(options);
@@ -354,12 +378,16 @@ const plugin = (app: SignalKApp): SignalKPlugin => {
             level: config.telemetry.level === 'off' ? 'health' : config.telemetry.level,
             watchdog,
             publishNotifications,
-            onKeys: (instance, keys, containers) => {
+            onKeys: (instance, containers) => {
               // Replaced, not merged: a container that has gone must stop
               // resolving, or a PUT to its path reaches Docker and fails as a
               // gateway error instead of saying plainly that it is not there.
               seen = replaceKnownContainers(seen, instance, containers);
-              puts?.register(instance, keys, prefix);
+              puts?.register(
+                instance,
+                containers.map((container) => container.key),
+                prefix,
+              );
             },
             onHealth: reportPolledHealth,
           });
@@ -382,7 +410,7 @@ const plugin = (app: SignalKApp): SignalKPlugin => {
         // running one does.
         shutdown();
         if (cause instanceof ConfigError) setError(cause.message);
-        else setError(`Failed to start: ${cause instanceof Error ? cause.message : String(cause)}`);
+        else setError(`Failed to start: ${messageOf(cause)}`);
       }
     },
 

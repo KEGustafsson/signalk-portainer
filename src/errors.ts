@@ -2,6 +2,11 @@ import { redactText } from './redact';
 
 export type AuthMode = 'apiKey' | 'userPass';
 
+/** The text of anything that can be thrown, which need not be an Error. */
+export function messageOf(cause: unknown): string {
+  return cause instanceof Error ? cause.message : String(cause);
+}
+
 /**
  * Every Portainer failure surfaces as one of these, carrying an actionable
  * hint rather than a bare status code. The hints encode the mistakes that
@@ -42,13 +47,11 @@ export class PortainerError extends Error {
 
   /** Maps to the HTTP status the facade should return to the browser. */
   get facadeStatus(): number {
-    if (this.status === 0) return 502;
-    if (this.status === 401 || this.status === 403) return 502;
-    // A 304 must never leave here: the browser treats it as "use your cache"
-    // and drops the body, so a JSON error payload sent with it is invisible.
-    // The lifecycle callers already claim Docker's 304 as success, so one
-    // reaching this point is a bug rather than a state the operator caused.
-    if (this.status === 304) return 500;
+    // Everything below 400 is a gateway problem: nothing answered, or a
+    // redirect did. None of those may reach the browser as themselves — it
+    // would act on a 302, and drop the body of a 304.
+    if (this.status < 400 || this.status === 403) return 502;
+    if (credentialRejected(this.status, this.path)) return 502;
     return this.status;
   }
 
@@ -62,16 +65,20 @@ export class PortainerError extends Error {
    */
   static hintFor(status: number, authMode: AuthMode, path = '', body?: string): string | undefined {
     const proxied = path.includes('/docker/');
+    if (status >= 300 && status < 400) {
+      return 'the address redirects elsewhere — set it to where Portainer itself answers';
+    }
+    if (credentialRejected(status, path)) {
+      return authMode === 'apiKey'
+        ? 'the API token was rejected. A ptr_ token belongs in the X-API-Key header, never in Authorization: Bearer'
+        : 'the username/password was rejected, or the cached JWT expired and could not be renewed';
+    }
     switch (status) {
       case 400:
         if (body && /HTTPS server/i.test(body)) {
           return 'Portainer is answering https on that port — change the address to https://';
         }
         return 'a required query parameter or body field is missing or malformed';
-      case 401:
-        return authMode === 'apiKey'
-          ? 'the API token was rejected. A ptr_ token belongs in the X-API-Key header, never in Authorization: Bearer'
-          : 'the username/password was rejected, or the cached JWT expired and could not be renewed';
       case 403:
         return proxied && /prune/.test(path)
           ? 'pruning through Portainer needs an administrator credential; a scoped user is refused'
@@ -102,7 +109,7 @@ export class PortainerError extends Error {
   ): Promise<PortainerError> {
     let body: string | undefined;
     try {
-      body = redactText((await res.text()).slice(0, 500)) || undefined;
+      body = redactText(await res.text()).slice(0, 500) || undefined;
     } catch {
       body = undefined;
     }
@@ -127,7 +134,7 @@ export class PortainerError extends Error {
     path: string,
     baseUrl: string,
   ): PortainerError {
-    const detail = redactText(cause instanceof Error ? cause.message : String(cause));
+    const detail = redactText(messageOf(cause));
     const code = causeCode(cause);
     const tls = code ? TLS_HINTS[code] : undefined;
     const transport = code ? TRANSPORT_HINTS[code] : undefined;
@@ -160,6 +167,11 @@ export class PortainerError extends Error {
       cause,
     });
   }
+}
+
+/** Portainer answers a wrong password with 422 on its login route, not 401. */
+function credentialRejected(status: number, path: string): boolean {
+  return status === 401 || (status === 422 && path === '/api/auth');
 }
 
 /** How long a quoted upstream sentence may be before it stops being a hint. */

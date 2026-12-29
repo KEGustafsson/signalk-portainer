@@ -1,6 +1,6 @@
 import type { ReactElement } from 'react';
-import { useEffect, useRef, useState } from 'react';
-import { useDialogFocus } from './dialogfocus';
+import { useState } from 'react';
+import { ActionDialog, Check } from './Dialog';
 import { formatBytes } from './format';
 
 /**
@@ -19,98 +19,49 @@ import { formatBytes } from './format';
  * default for the reason `removeVolumes` is.
  */
 export function ImagePruneDialog({
-  /** What Docker says is reclaimable, when /df has answered. */
   reclaimable,
   busy,
   onCancel,
   onConfirm,
 }: {
+  /** What Docker says is reclaimable, when /df has answered. */
   reclaimable?: number;
   busy: boolean;
   onCancel: () => void;
   onConfirm: (options: { all: boolean }) => void;
 }): ReactElement {
   const [all, setAll] = useState(false);
-  const cancelRef = useRef<HTMLButtonElement>(null);
-
-  // Focus lands on Cancel: a stray Enter should do nothing. The hook also
-  // keeps Tab inside the dialog and hands focus back on the way out.
-  const dialogRef = useDialogFocus(cancelRef);
-
-  useEffect(() => {
-    const onKey = (event: KeyboardEvent): void => {
-      if (event.key === 'Escape') onCancel();
-    };
-    document.addEventListener('keydown', onKey);
-    return () => document.removeEventListener('keydown', onKey);
-  }, [busy, onCancel]);
 
   return (
-    <div
-      className="modal d-block"
-      role="dialog"
-      aria-modal="true"
-      aria-labelledby="portainer-image-prune-title"
-      ref={dialogRef}
-      style={{ background: 'rgba(0,0,0,0.5)' }}
+    <ActionDialog
+      title="Reclaim image space?"
+      action={all ? 'Delete unused images' : 'Delete untagged layers'}
+      busy={busy}
+      onCancel={onCancel}
+      onConfirm={() => onConfirm({ all })}
     >
-      <div className="modal-dialog modal-dialog-centered">
-        <div className="modal-content">
-          <div className="modal-header">
-            <h5 className="modal-title" id="portainer-image-prune-title">
-              Reclaim image space?
-            </h5>
-          </div>
-          <div className="modal-body">
-            <p className="mb-0">
-              Untagged layers left behind by earlier deploys are deleted. Nothing can be deployed
-              from those, so nothing that runs today is affected.
-            </p>
-
-            <div className="form-check mt-3">
-              <input
-                className="form-check-input"
-                type="checkbox"
-                id="portainer-prune-all"
-                checked={all}
-                onChange={(event) => setAll(event.target.checked)}
-              />
-              <label className="form-check-label" htmlFor="portainer-prune-all">
-                Also delete tagged images no container is using
-              </label>
-            </div>
-            {all ? (
-              <p className="text-muted small mt-2 mb-0">
-                That includes the previous tag of anything recently updated — the image a rollback
-                would have used. Getting one back means pulling it again, which needs a working
-                connection.
-              </p>
-            ) : null}
-
-            {/* Docker's own figure, not a sum of the rows: see
-                reclaimableImageBytes. Absent rather than guessed at when the
-                disk-usage read has not answered. */}
-            <p className="text-muted small mt-3 mb-0">
-              {reclaimable === undefined
-                ? 'Docker has not reported how much is reclaimable.'
-                : `Docker reports ${formatBytes(reclaimable)} reclaimable across all unused images.`}
-            </p>
-          </div>
-          <div className="modal-footer">
-            <button type="button" className="btn btn-secondary" ref={cancelRef} onClick={onCancel}>
-              {busy ? 'Close' : 'Cancel'}
-            </button>
-            <button
-              type="button"
-              className="btn btn-danger"
-              disabled={busy}
-              onClick={() => onConfirm({ all })}
-            >
-              {busy ? 'Working…' : all ? 'Delete unused images' : 'Delete untagged layers'}
-            </button>
-          </div>
-        </div>
-      </div>
-    </div>
+      <p className="mb-3">
+        Untagged layers left behind by earlier deploys are deleted. Nothing can be deployed from
+        those, so nothing that runs today is affected.
+      </p>
+      <Check
+        label="Also delete tagged images no container is using"
+        checked={all}
+        onChange={setAll}
+      />
+      {all ? (
+        <p className="text-muted small mt-2 mb-0">
+          That includes the previous tag of anything recently updated — the image a rollback would
+          have used. Getting one back means pulling it again, which needs a working connection.
+        </p>
+      ) : null}
+      {/* Docker's own figure, not a sum of the rows: see reclaimableImageBytes.
+          Absent rather than guessed at when that read has not answered. */}
+      <p className="text-muted small mt-3 mb-0">
+        {reclaimable === undefined
+          ? 'Docker has not reported how much is reclaimable.'
+          : `Docker reports ${formatBytes(reclaimable)} reclaimable across all unused images.`}
+      </p>
+    </ActionDialog>
   );
 }

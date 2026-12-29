@@ -32,10 +32,10 @@ import {
   stateColour,
 } from './format';
 import {
-  isActive,
   stackActionLabel,
   stackActionState,
   stackActionsFor,
+  stackStatus,
   type StackAction,
 } from './stackcontrol';
 
@@ -67,7 +67,7 @@ const ENVIRONMENT_TYPES: Record<number, string> = {
   7: 'Edge agent (Kubernetes)',
 };
 
-export function EmptyRow({ columns, message }: { columns: number; message: string }): ReactElement {
+function EmptyRow({ columns, message }: { columns: number; message: string }): ReactElement {
   return (
     <tr>
       <td colSpan={columns} className="text-muted text-center py-3">
@@ -222,12 +222,12 @@ export function EnvironmentsTable({
               <td>{row.name}</td>
               <td>{ENVIRONMENT_TYPES[row.type] ?? `Type ${row.type}`}</td>
               <td>
-                <span className={`badge bg-${healthColour(row.health)}`}>{row.health}</span>
+                <span className={`badge text-bg-${healthColour(row.health)}`}>{row.health}</span>
               </td>
               <td className="text-muted small">{row.url ?? '—'}</td>
               <td>
                 {row.isSelected ? (
-                  <span className="badge bg-primary">selected</span>
+                  <span className="badge text-bg-primary">selected</span>
                 ) : select ? (
                   <GatedButton
                     className="btn btn-sm btn-outline-primary"
@@ -305,14 +305,14 @@ export function ContainersTable({
             <td>
               {containerName(row.Names)}
               {isSelfRow(actions?.control, row.Id) ? (
-                <span className="badge bg-info ms-2" title="The container running Signal K">
+                <span className="badge text-bg-info ms-2" title="The container running Signal K">
                   Signal K
                 </span>
               ) : null}
               <div className="text-muted small">{shortId(row.Id)}</div>
             </td>
             <td>
-              <span className={`badge bg-${stateColour(row.State)}`}>{row.State}</span>
+              <span className={`badge text-bg-${stateColour(row.State)}`}>{row.State}</span>
               <div className="text-muted small">{row.Status}</div>
             </td>
             <td className="small">{row.Image}</td>
@@ -399,9 +399,14 @@ function ActionButtons({
 
 export interface StackActionsProps {
   control?: ControlState;
-  /** Id of the stack a request is currently in flight for. */
-  busyId?: number;
+  /** The keys requests are in flight for, a stack's being `stackKey` of its id. */
+  busyIds?: ReadonlySet<string>;
   onAction: (stack: Stack, action: StackAction) => void;
+}
+
+/** A stack's place among the ids that are busy; its own is a bare number. */
+export function stackKey(id: number | 'new'): string {
+  return `stack:${id}`;
 }
 
 export function StacksTable({
@@ -424,8 +429,8 @@ export function StacksTable({
           <tr key={row.Id}>
             <td>{row.Name}</td>
             <td>
-              <span className={`badge bg-${isActive(row) ? 'success' : 'secondary'}`}>
-                {isActive(row) ? 'active' : 'inactive'}
+              <span className={`badge text-bg-${stackStatus(row).colour}`}>
+                {stackStatus(row).label}
               </span>
             </td>
             <td>{row.Type === 1 ? 'Swarm' : row.Type === 3 ? 'Kubernetes' : 'Compose'}</td>
@@ -443,7 +448,7 @@ export function StacksTable({
 }
 
 function StackButtons({ row, actions }: { row: Stack; actions: StackActionsProps }): ReactElement {
-  const busy = actions.busyId === row.Id;
+  const busy = actions.busyIds?.has(stackKey(row.Id)) === true;
   return (
     <div className="btn-group btn-group-sm" role="group" aria-label={`Actions for ${row.Name}`}>
       {stackActionsFor(row).map((action) => (
@@ -452,7 +457,7 @@ function StackButtons({ row, actions }: { row: Stack; actions: StackActionsProps
           className={`btn btn-outline-${action === 'delete' ? 'danger' : 'secondary'}`}
           label={stackActionLabel(action)}
           // A button that will not act carries the setting that would enable it.
-          reason={gateReason(stackActionState(actions.control, row, action), busy, 'stack')}
+          reason={gateReason(stackActionState(actions.control, action), busy, 'stack')}
           onPress={() => actions.onAction(row, action)}
         />
       ))}
@@ -546,11 +551,11 @@ function ImageUse({
   const users = imageUsers(actions.usage, image.Id);
   if (users === undefined) return null;
   return users > 0 ? (
-    <span className="badge bg-secondary ms-2" title={`${users} container(s) are using it`}>
+    <span className="badge text-bg-secondary ms-2" title={`${users} container(s) are using it`}>
       in use
     </span>
   ) : (
-    <span className="badge bg-light text-dark ms-2" title="No container is using it">
+    <span className="badge text-bg-light ms-2" title="No container is using it">
       unused
     </span>
   );
@@ -644,13 +649,15 @@ export function NodesTable({ rows }: { rows: DockerNode[] }): ReactElement {
             <td>
               {row.Description?.Hostname ?? shortId(row.ID)}
               {row.ManagerStatus?.Leader ? (
-                <span className="badge bg-primary ms-2">leader</span>
+                <span className="badge text-bg-primary ms-2">leader</span>
               ) : null}
             </td>
             <td>{row.Spec?.Role ?? '—'}</td>
             <td>{row.Spec?.Availability ?? '—'}</td>
             <td>
-              <span className={`badge bg-${row.Status?.State === 'ready' ? 'success' : 'warning'}`}>
+              <span
+                className={`badge text-bg-${row.Status?.State === 'ready' ? 'success' : 'warning'}`}
+              >
                 {row.Status?.State ?? 'unknown'}
               </span>
             </td>

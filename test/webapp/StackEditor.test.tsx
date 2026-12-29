@@ -1,7 +1,7 @@
 /**
  * @jest-environment jsdom
  */
-import { render, screen, waitFor } from '@testing-library/react';
+import { cleanup, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { ApiError } from '../../src/webapp/api';
 import { StackEditor, type StackDeployment } from '../../src/webapp/StackEditor';
@@ -24,9 +24,10 @@ const gitStack: Stack = {
   GitConfig: { URL: 'https://example.test/boat/stacks', ReferenceName: 'refs/heads/main' },
 };
 
-const withFile = (content = 'services:\n  influxdb:\n') =>
+/** The file route's answer: unmasked, unlike the stack the list gave the editor. */
+const withFile = (content = 'services:\n  influxdb:\n', env = fileStack.Env) =>
   jest.fn(() =>
-    Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve({ content }) }),
+    Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve({ content, env }) }),
   );
 
 const renderEditor = (
@@ -41,6 +42,7 @@ const renderEditor = (
       target={{ kind: 'existing', stack: fileStack }}
       instance="boat"
       canDeploy
+      canPrune
       busy={false}
       onDeploy={onDeploy}
       onClose={onClose}
@@ -63,6 +65,27 @@ describe('StackEditor', () => {
     );
     expect(screen.getByLabelText('Variable 1 name')).toHaveValue('TZ');
     expect(screen.getByLabelText('Variable 1 value')).toHaveValue('Europe/Helsinki');
+  });
+
+  it('edits the environment the file came with, not the masked one in the list', async () => {
+    const user = userEvent.setup();
+    const { onDeploy } = renderEditor({
+      target: {
+        kind: 'existing',
+        stack: { ...fileStack, Env: [{ name: 'KEY', value: '[redacted]' }] },
+      },
+      fetch: withFile(undefined, [{ name: 'KEY', value: 'ptr_real' }]) as unknown as typeof fetch,
+    });
+    // Nothing typed before the read lands could survive it.
+    expect(screen.getByLabelText('Compose file')).toHaveAttribute('readonly');
+    await waitFor(() => expect(screen.getByLabelText('Variable 1 value')).toHaveValue('ptr_real'));
+
+    await user.type(screen.getByLabelText('Compose file'), '  web:\n');
+    await user.click(screen.getByRole('button', { name: 'Deploy' }));
+
+    expect((onDeploy.mock.calls[0]?.[0] as StackDeployment).env).toEqual([
+      { name: 'KEY', value: 'ptr_real' },
+    ]);
   });
 
   it('asks the selected instance for the file', async () => {
@@ -104,6 +127,59 @@ describe('StackEditor', () => {
     expect(deployment.env).toEqual([{ name: 'TZ', value: 'UTC' }]);
     expect(deployment.prune).toBe(true);
     expect(deployment.pullImage).toBe(false);
+  });
+
+  it('deploys an unchanged file when the images are to be pulled again', async () => {
+    // The only way to refresh a `:latest` stack that has no repository.
+    const user = userEvent.setup();
+    const { onDeploy } = renderEditor();
+    await waitFor(() =>
+      expect(screen.getByLabelText('Compose file')).toHaveValue('services:\n  influxdb:\n'),
+    );
+
+    await user.click(screen.getByLabelText('Pull images again'));
+    await user.click(screen.getByRole('button', { name: 'Deploy' }));
+
+    expect((onDeploy.mock.calls[0]?.[0] as StackDeployment).pullImage).toBe(true);
+  });
+
+  it('lets go of pruning when it stops being allowed', async () => {
+    // Ticked, then disabled: it could not be unticked, and every deploy from
+    // this editor would have been refused.
+    const user = userEvent.setup();
+    const onDeploy = jest.fn<void, [StackDeployment]>();
+    const editor = (canPrune: boolean) => (
+      <StackEditor
+        target={{ kind: 'existing', stack: fileStack }}
+        instance="boat"
+        canDeploy
+        canPrune={canPrune}
+        busy={false}
+        onDeploy={onDeploy}
+        onClose={jest.fn()}
+      />
+    );
+    const { rerender } = render(editor(true));
+    await screen.findByLabelText('Variable 1 name');
+    await user.click(screen.getByLabelText('Remove services no longer in the file'));
+
+    rerender(editor(false));
+    expect(screen.getByLabelText('Remove services no longer in the file')).not.toBeChecked();
+    await user.click(screen.getByLabelText('Pull images again'));
+    await user.click(screen.getByRole('button', { name: 'Deploy' }));
+
+    expect(onDeploy.mock.calls[0]?.[0].prune).toBe(false);
+  });
+
+  it('offers pruning only where it would be allowed, and never for a new stack', async () => {
+    renderEditor({ canPrune: false });
+    await screen.findByLabelText('Variable 1 name');
+    expect(screen.getByLabelText('Remove services no longer in the file')).toBeDisabled();
+    cleanup();
+
+    renderEditor({ target: { kind: 'new' } });
+    expect(screen.queryByLabelText('Remove services no longer in the file')).toBeNull();
+    expect(screen.queryByLabelText('Pull images again')).toBeNull();
   });
 
   it('drops a variable the operator removed', async () => {
@@ -242,7 +318,10 @@ describe('StackEditor', () => {
       // operator carried on typing into a different variable than the one they
       // meant.
       const user = userEvent.setup();
-      renderEditor({ target: { kind: 'existing', stack: twoVars } });
+      renderEditor({
+        target: { kind: 'existing', stack: twoVars },
+        fetch: withFile(undefined, twoVars.Env) as unknown as typeof fetch,
+      });
       await waitFor(() =>
         expect(screen.getByLabelText('Compose file')).toHaveValue('services:\n  influxdb:\n'),
       );
@@ -368,6 +447,7 @@ describe('StackEditor', () => {
           target={{ kind: 'existing', stack: fileStack }}
           instance="boat"
           canDeploy
+          canPrune
           busy={false}
           onDeploy={jest.fn()}
           onClose={jest.fn()}
@@ -415,10 +495,15 @@ describe('StackEditor', () => {
 
   it('keeps a failed deploy on screen without throwing the file away', async () => {
     renderEditor({
-      result: { ok: false, error: new ApiError(400, 'Stack is deployed from a repository') },
+      outcome: {
+        ok: false,
+        error: new ApiError(400, 'The update failed with 400', undefined, 'yaml: line 5: no key'),
+      },
     });
 
-    expect(await screen.findByText('Stack is deployed from a repository')).toBeInTheDocument();
+    expect(await screen.findByText('The update failed with 400')).toBeInTheDocument();
+    // Portainer's own words with it: they are what says which line to fix.
+    expect(screen.getByText('yaml: line 5: no key')).toBeInTheDocument();
     // The editor is still here, still holding what was typed.
     expect(screen.getByLabelText('Compose file')).toBeInTheDocument();
   });
@@ -504,12 +589,18 @@ describe('StackEditor', () => {
     });
   });
 
-  it('closes on Escape, but not while a deploy is in flight', async () => {
+  it('can be left while a deploy is in flight, after asking', async () => {
+    // A link that drops without saying so leaves the deploy hanging for minutes,
+    // and with no way out the panel behind the editor is out of reach as well.
     const user = userEvent.setup();
     const { onClose } = renderEditor({ busy: true });
+    await screen.findByLabelText('Variable 1 name');
+    await user.type(screen.getByLabelText('Compose file'), '  web:\n');
 
     await user.keyboard('{Escape}');
-    // Closing would not stop the deploy; it would only hide it.
-    expect(onClose).not.toHaveBeenCalled();
+    expect(screen.getByRole('alert')).toHaveTextContent('Close while it is deploying?');
+    await user.click(screen.getByRole('button', { name: 'Discard' }));
+
+    expect(onClose).toHaveBeenCalled();
   });
 });

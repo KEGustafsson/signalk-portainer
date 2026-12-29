@@ -1,8 +1,8 @@
 import type { ReactElement } from 'react';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { DockerContainer } from '../types';
-import { ApiError, apiGet, apiUrl } from './api';
-import { useDialogFocus } from './dialogfocus';
+import { ApiError, apiGet, apiUrl, asApiError, isAbort } from './api';
+import { Check, Dialog } from './Dialog';
 import { containerName, shortId } from './format';
 import {
   DEFAULT_QUERY,
@@ -18,6 +18,7 @@ import {
   type BufferedLine,
   type LogQuery,
 } from './logstream';
+import { Banner, Failure } from './Outcome';
 
 /**
  * A container's logs, one-shot or live.
@@ -60,21 +61,9 @@ export function LogViewer({
   // following at all.
   const pinned = useRef(true);
   const closeRef = useRef<HTMLButtonElement>(null);
-  // Focus starts on Close, stays inside the dialog, and goes back to the row
-  // the operator opened it from.
-  const dialogRef = useDialogFocus(closeRef);
-
   const name = containerName(container.Names);
   const id = container.Id;
   const streaming = follow && canFollow();
-
-  useEffect(() => {
-    const onKey = (event: KeyboardEvent): void => {
-      if (event.key === 'Escape') onClose();
-    };
-    document.addEventListener('keydown', onKey);
-    return () => document.removeEventListener('keydown', onKey);
-  }, [onClose]);
 
   // One effect for both modes: each change of what is being asked for starts
   // over, and its cleanup is the only thing that ends the previous read —
@@ -99,7 +88,7 @@ export function LogViewer({
         })
         .catch((cause: unknown) => {
           // A cancelled request is this effect being replaced, not a failure.
-          if (cause instanceof Error && cause.name === 'AbortError') return;
+          if (isAbort(cause)) return;
           setError(asApiError(cause));
           setStatus({ kind: 'idle' });
         });
@@ -118,26 +107,32 @@ export function LogViewer({
       const line = parseLineEvent(event.data);
       if (line) setLines((current) => appendLines(current, [line]));
     });
-    source.addEventListener('end', () => {
-      // Docker ended it: the container stopped. Closing here is what stops the
-      // EventSource reconnecting into a loop against a container that is gone.
+    source.addEventListener('end', (event: MessageEvent<string>) => {
+      // Usually Docker: the container stopped. When it was the plugin, the frame
+      // says so. Closing here is what stops the EventSource reconnecting into a
+      // loop against a stream that is over.
       shut();
-      setStatus({ kind: 'ended', detail: 'the container stopped or Docker closed the stream' });
+      setStatus({
+        kind: 'ended',
+        detail:
+          textField(event.data, 'reason') ?? 'the container stopped or Docker closed the stream',
+      });
     });
     source.addEventListener('error', (event: Event) => {
       // Two different events arrive under this name: the server's own error
       // frame, which carries a message, and the browser's connection failure,
       // which carries nothing.
       const data = (event as MessageEvent<unknown>).data;
-      const reported = typeof data === 'string' ? readError(data) : undefined;
+      const message = textField(data, 'error');
       shut();
       setError(
-        reported ??
-          new ApiError(
-            0,
-            'The log stream stopped',
-            'the connection to Signal K was lost, or the plugin refused the stream',
-          ),
+        message === undefined
+          ? new ApiError(
+              0,
+              'The log stream stopped',
+              'the connection to Signal K was lost, or the plugin refused the stream',
+            )
+          : new ApiError(0, message, textField(data, 'hint'), textField(data, 'detail')),
       );
       setStatus({ kind: 'ended' });
     });
@@ -181,220 +176,165 @@ export function LogViewer({
   }, [shown, name, instance]);
 
   return (
-    <div
-      className="modal d-block"
-      role="dialog"
-      aria-modal="true"
-      aria-labelledby="portainer-logs-title"
-      ref={dialogRef}
-      style={{ background: 'rgba(0,0,0,0.5)' }}
+    <Dialog
+      title={`Logs — ${name}`}
+      subtitle={shortId(container.Id)}
+      wide
+      initialFocus={closeRef}
+      onEscape={onClose}
+      footer={
+        <>
+          <button
+            type="button"
+            className="btn btn-outline-secondary"
+            onClick={() => setReloads((count) => count + 1)}
+          >
+            Reload
+          </button>
+          <button
+            type="button"
+            className="btn btn-outline-primary"
+            disabled={shown.length === 0}
+            onClick={download}
+          >
+            Download
+          </button>
+          <button type="button" className="btn btn-secondary" ref={closeRef} onClick={onClose}>
+            Close
+          </button>
+        </>
+      }
     >
-      <div className="modal-dialog modal-xl modal-dialog-centered">
-        <div className="modal-content">
-          <div className="modal-header">
-            <h5 className="modal-title" id="portainer-logs-title">
-              Logs — {name}
-            </h5>
-            <span className="text-muted small ms-2">{shortId(container.Id)}</span>
-          </div>
+      <div className="d-flex flex-wrap align-items-center gap-3 mb-2">
+        <div className="d-flex align-items-center gap-1">
+          <label className="form-label mb-0 small text-muted" htmlFor="portainer-logs-tail">
+            Lines
+          </label>
+          <select
+            id="portainer-logs-tail"
+            className="form-select form-select-sm w-auto"
+            value={query.tail}
+            onChange={(event) =>
+              setQuery((current) => ({ ...current, tail: Number(event.target.value) }))
+            }
+          >
+            {TAIL_CHOICES.map((choice) => (
+              <option key={choice} value={choice}>
+                {choice}
+              </option>
+            ))}
+          </select>
+        </div>
 
-          <div className="modal-body">
-            <div className="d-flex flex-wrap align-items-center gap-3 mb-2">
-              <div className="d-flex align-items-center gap-1">
-                <label className="form-label mb-0 small text-muted" htmlFor="portainer-logs-tail">
-                  Lines
-                </label>
-                <select
-                  id="portainer-logs-tail"
-                  className="form-select form-select-sm w-auto"
-                  value={query.tail}
-                  onChange={(event) =>
-                    setQuery((current) => ({ ...current, tail: Number(event.target.value) }))
-                  }
-                >
-                  {TAIL_CHOICES.map((choice) => (
-                    <option key={choice} value={choice}>
-                      {choice}
-                    </option>
-                  ))}
-                </select>
-              </div>
+        <div className="d-flex align-items-center gap-1">
+          <label className="form-label mb-0 small text-muted" htmlFor="portainer-logs-since">
+            Since
+          </label>
+          <select
+            id="portainer-logs-since"
+            className="form-select form-select-sm w-auto"
+            value={query.sinceSeconds}
+            onChange={(event) =>
+              setQuery((current) => ({
+                ...current,
+                sinceSeconds: Number(event.target.value),
+              }))
+            }
+          >
+            {SINCE_CHOICES.map((choice) => (
+              <option key={choice.seconds} value={choice.seconds}>
+                {choice.label}
+              </option>
+            ))}
+          </select>
+        </div>
 
-              <div className="d-flex align-items-center gap-1">
-                <label className="form-label mb-0 small text-muted" htmlFor="portainer-logs-since">
-                  Since
-                </label>
-                <select
-                  id="portainer-logs-since"
-                  className="form-select form-select-sm w-auto"
-                  value={query.sinceSeconds}
-                  onChange={(event) =>
-                    setQuery((current) => ({
-                      ...current,
-                      sinceSeconds: Number(event.target.value),
-                    }))
-                  }
-                >
-                  {SINCE_CHOICES.map((choice) => (
-                    <option key={choice.seconds} value={choice.seconds}>
-                      {choice.label}
-                    </option>
-                  ))}
-                </select>
-              </div>
+        <Check
+          label="Timestamps"
+          checked={query.timestamps}
+          onChange={(checked) => setQuery((current) => ({ ...current, timestamps: checked }))}
+        />
+        <Check
+          label="Follow"
+          checked={follow}
+          disabled={!canFollow()}
+          title={canFollow() ? undefined : 'This browser cannot follow a stream (no EventSource)'}
+          onChange={setFollow}
+        />
+        <Check label="stderr only" checked={stderrOnly} onChange={setStderrOnly} />
+        <Check label="Wrap" checked={wrap} onChange={setWrap} />
 
-              <Check
-                id="portainer-logs-timestamps"
-                label="Timestamps"
-                checked={query.timestamps}
-                onChange={(checked) => setQuery((current) => ({ ...current, timestamps: checked }))}
-              />
-              <Check
-                id="portainer-logs-follow"
-                label="Follow"
-                checked={follow}
-                disabled={!canFollow()}
-                title={
-                  canFollow() ? undefined : 'This browser cannot follow a stream (no EventSource)'
-                }
-                onChange={setFollow}
-              />
-              <Check
-                id="portainer-logs-stderr"
-                label="stderr only"
-                checked={stderrOnly}
-                onChange={setStderrOnly}
-              />
-              <Check id="portainer-logs-wrap" label="Wrap" checked={wrap} onChange={setWrap} />
+        {/* The live region for this dialog. A screen reader hears "Live
+            · 412 lines" or "Stream ended" from here — one short sentence
+            — rather than every line the container writes. */}
+        <span className="small text-muted ms-auto" role="status">
+          {describe(status, shown.length)}
+        </span>
+      </div>
 
-              {/* The live region for this dialog. A screen reader hears "Live
-                  · 412 lines" or "Stream ended" from here — one short sentence
-                  — rather than every line the container writes. */}
-              <span className="small text-muted ms-auto" role="status">
-                {describe(status, shown.length)}
-              </span>
-            </div>
-
-            {error ? (
-              <div className="alert alert-danger py-2" role="alert">
-                <div className="d-flex justify-content-between align-items-start">
-                  <div>
-                    <div>{error.message}</div>
-                    {error.hint ? <div className="small mt-1">{error.hint}</div> : null}
-                  </div>
-                  <button
-                    type="button"
-                    className="btn btn-sm btn-outline-danger"
-                    onClick={() => setReloads((count) => count + 1)}
-                  >
-                    Retry
-                  </button>
-                </div>
-              </div>
-            ) : null}
-
-            <div
-              className="border rounded bg-dark text-light p-2 font-monospace small"
-              style={{ height: '60vh', overflow: 'auto' }}
-              ref={pane}
-              onScroll={onScroll}
-              role="log"
-              // Silenced while following. `role="log"` makes the whole buffer a
-              // polite live region, so a followed container reads its own
-              // output aloud, without pause and with no way to stop it short of
-              // closing the dialog. The status beside the controls carries what
-              // is worth announcing instead.
-              aria-live={streaming ? 'off' : 'polite'}
-              aria-label={`Logs for ${name}`}
-            >
-              {shown.length === 0 ? (
-                <div className="text-muted">
-                  {status.kind === 'loading' ? 'Loading…' : 'No log lines'}
-                </div>
-              ) : (
-                shown.map((line) => (
-                  <div
-                    // The sequence number the buffer stamped on, never the
-                    // index: the buffer drops its oldest line once it is full,
-                    // which shifts every remaining line down a position, and an
-                    // index key would then match nothing — React would unmount
-                    // and rebuild all 5000 rows for every single line that
-                    // arrives.
-                    key={line.seq}
-                    className={line.stream === 'stderr' ? 'text-warning' : undefined}
-                    style={{
-                      whiteSpace: wrap ? 'pre-wrap' : 'pre',
-                      overflowWrap: wrap ? 'anywhere' : 'normal',
-                    }}
-                  >
-                    {/* Written out, not only coloured: colour alone is no
-                        distinction to an operator who cannot see it, and the
-                        downloaded file has marked stderr this way all along. */}
-                    {line.stream === 'stderr' ? (
-                      <span className="badge text-bg-warning me-1">stderr</span>
-                    ) : null}
-                    {line.text}
-                  </div>
-                ))
-              )}
-            </div>
-          </div>
-
-          <div className="modal-footer">
+      {error ? (
+        <Banner
+          kind="danger"
+          action={
             <button
               type="button"
-              className="btn btn-outline-secondary"
+              className="btn btn-sm btn-outline-danger"
               onClick={() => setReloads((count) => count + 1)}
             >
-              Reload
+              Retry
             </button>
-            <button
-              type="button"
-              className="btn btn-outline-primary"
-              disabled={shown.length === 0}
-              onClick={download}
-            >
-              Download
-            </button>
-            <button type="button" className="btn btn-secondary" ref={closeRef} onClick={onClose}>
-              Close
-            </button>
-          </div>
-        </div>
-      </div>
-    </div>
-  );
-}
+          }
+        >
+          <Failure error={error} />
+        </Banner>
+      ) : null}
 
-function Check({
-  id,
-  label,
-  checked,
-  onChange,
-  disabled,
-  title,
-}: {
-  id: string;
-  label: string;
-  checked: boolean;
-  onChange: (checked: boolean) => void;
-  disabled?: boolean;
-  title?: string;
-}): ReactElement {
-  return (
-    <div className="form-check mb-0" title={title}>
-      <input
-        className="form-check-input"
-        type="checkbox"
-        id={id}
-        checked={checked}
-        disabled={disabled}
-        onChange={(event) => onChange(event.target.checked)}
-      />
-      <label className="form-check-label small" htmlFor={id}>
-        {label}
-      </label>
-    </div>
+      <div
+        className="border rounded bg-dark text-light p-2 font-monospace small"
+        style={{ height: '60vh', overflow: 'auto' }}
+        ref={pane}
+        onScroll={onScroll}
+        role="log"
+        // Silenced while following. `role="log"` makes the whole buffer a
+        // polite live region, so a followed container reads its own
+        // output aloud, without pause and with no way to stop it short of
+        // closing the dialog. The status beside the controls carries what
+        // is worth announcing instead.
+        aria-live={streaming ? 'off' : 'polite'}
+        aria-label={`Logs for ${name}`}
+      >
+        {shown.length === 0 ? (
+          <div className="opacity-75">
+            {status.kind === 'loading' ? 'Loading…' : 'No log lines'}
+          </div>
+        ) : (
+          shown.map((line) => (
+            <div
+              // The sequence number the buffer stamped on, never the
+              // index: the buffer drops its oldest line once it is full,
+              // which shifts every remaining line down a position, and an
+              // index key would then match nothing — React would unmount
+              // and rebuild all 5000 rows for every single line that
+              // arrives.
+              key={line.seq}
+              className={line.stream === 'stderr' ? 'text-warning' : undefined}
+              style={{
+                whiteSpace: wrap ? 'pre-wrap' : 'pre',
+                overflowWrap: wrap ? 'anywhere' : 'normal',
+              }}
+            >
+              {/* Written out, not only coloured: colour alone is no
+                  distinction to an operator who cannot see it, and the
+                  downloaded file has marked stderr this way all along. */}
+              {line.stream === 'stderr' ? (
+                <span className="badge text-bg-warning me-1">stderr</span>
+              ) : null}
+              {line.text}
+            </div>
+          ))
+        )}
+      </div>
+    </Dialog>
   );
 }
 
@@ -413,18 +353,13 @@ function describe(status: Status, count: number): string {
   }
 }
 
-/** The server's own error frame, which carries what went wrong. */
-function readError(data: string): ApiError | undefined {
+/** One string out of an event's JSON, or undefined when it is not there. */
+function textField(data: unknown, field: string): string | undefined {
+  if (typeof data !== 'string') return undefined;
   try {
-    const body = JSON.parse(data) as { error?: unknown; hint?: unknown };
-    if (typeof body.error !== 'string') return undefined;
-    return new ApiError(0, body.error, typeof body.hint === 'string' ? body.hint : undefined);
+    const value = (JSON.parse(data) as Record<string, unknown> | null)?.[field];
+    return typeof value === 'string' ? value : undefined;
   } catch {
     return undefined;
   }
-}
-
-function asApiError(cause: unknown): ApiError {
-  if (cause instanceof ApiError) return cause;
-  return new ApiError(0, cause instanceof Error ? cause.message : String(cause));
 }

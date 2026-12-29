@@ -1,5 +1,5 @@
 import type { TelemetryLevel } from './config';
-import { assignKeys, joinPath, parseHealth } from './paths';
+import { assignKeys, joinPath, nameOf, parseHealth } from './paths';
 import type { DockerContainer } from './types';
 
 /**
@@ -39,14 +39,13 @@ const SUFFIXES: Record<Exclude<TelemetryLevel, 'off'>, readonly string[]> = {
 
 /** Everything published for one container, keyed by path suffix. */
 function containerValues(container: DockerContainer): Record<string, unknown> {
-  const name = container.Names?.[0]?.replace(/^\//, '');
   return {
     state: container.State,
     // undefined for a container with no healthcheck; dropped below rather than
     // published as null, which would read as "unhealthy" in a dashboard.
     health: parseHealth(container.Status),
     image: container.Image,
-    name,
+    name: nameOf(container),
     id: container.Id.slice(0, 12),
   };
 }

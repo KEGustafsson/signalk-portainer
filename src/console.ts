@@ -10,7 +10,8 @@
 
 import { WebSocket } from 'ws';
 import type { PortainerClient } from './client';
-import { relay, RELAY_CLOSE, type RelaySocket } from './execrelay';
+import { messageOf } from './errors';
+import { asPayload, relay, RELAY_CLOSE, type RelaySocket } from './execrelay';
 import type { ConsoleSessions } from './consolesessions';
 import type { ExecTickets } from './exectickets';
 import type { InstanceRegistry } from './registry';
@@ -23,7 +24,7 @@ import { StreamLimiter, StreamLimitError } from './streamlimit';
  * `CONSOLE_URL` — a different name on purpose, so a reader can tell the two
  * apart.
  */
-export const CONSOLE_MOUNT = '/console';
+const CONSOLE_MOUNT = '/console';
 
 /** What `registerWebSocket` gives back, narrowed to what this uses. */
 export interface ConsoleEndpoint {
@@ -40,7 +41,7 @@ export interface ConsoleServer {
 }
 
 /** Everything needed to reach Portainer's exec socket, TLS included. */
-export interface ConsoleTarget {
+interface ConsoleTarget {
   url: string;
   headers: Record<string, string>;
   tls?: { ca?: string; rejectUnauthorized?: boolean; servername?: string } | undefined;
@@ -103,27 +104,9 @@ function messageSize(data: unknown): number {
   return 0;
 }
 
-/** A queued message in the form the upstream socket takes. */
-function asBytes(data: unknown): string | Uint8Array {
-  if (typeof data === 'string') return data;
-  if (data instanceof Uint8Array) return data;
-  if (data instanceof ArrayBuffer) return new Uint8Array(data);
-  if (Array.isArray(data)) {
-    const parts = data.filter((part): part is Uint8Array => part instanceof Uint8Array);
-    const joined = new Uint8Array(parts.reduce((total, part) => total + part.length, 0));
-    let at = 0;
-    for (const part of parts) {
-      joined.set(part, at);
-      at += part.length;
-    }
-    return joined;
-  }
-  return String(data);
-}
-
 export function openConsole(options: ConsoleOptions): ConsoleServer {
   const endpoint = options.register(CONSOLE_MOUNT);
-  const limits = options.limits ?? new StreamLimiter(CONSOLE_LIMITS);
+  const limits = options.limits ?? new StreamLimiter(CONSOLE_LIMITS, 'consoles');
   const open = new Set<() => void>();
   // Accepting is asynchronous — a ticket, then Portainer — and close() can run
   // in the middle of it. Without this, a connection that finished arriving
@@ -137,9 +120,7 @@ export function openConsole(options: ConsoleOptions): ConsoleServer {
     // the listeners it registers first, say — would otherwise be an unhandled
     // rejection, and Node ends the whole Signal K process on one of those.
     void accept(socket, request, options, limits, open, state).catch((cause: unknown) => {
-      options.log(
-        `console connection failed: ${cause instanceof Error ? cause.message : String(cause)}`,
-      );
+      options.log(`console connection failed: ${messageOf(cause)}`);
     });
   });
 
@@ -212,7 +193,16 @@ async function accept(
   }
 
   let release: (() => void) | undefined;
-  let sessionAdded = false;
+  // Whatever has been taken so far. Both halves are harmless when there is
+  // nothing to give back, and a slot missed on any path below is one fewer
+  // console until Signal K restarts.
+  const giveBack = (): void => {
+    release?.();
+    options.sessions.remove(grant.session);
+  };
+  /** True once there is nobody to open a shell for. */
+  const abandoned = (): boolean => state.closing || gone;
+  const forNobody = 'the console is no longer available';
   try {
     // The permit first, so a refusal costs nothing else. Then the session,
     // before anything is awaited: `ws` writes the 101 response before it
@@ -221,8 +211,7 @@ async function accept(
     // exec socket and the upstream handshake. A session added after those
     // awaits made that first resize a 404, and the shell then stayed at
     // Docker's 80x24 for the rest of its life, which is the failure this
-    // session table exists to prevent. Removed again on every path below
-    // that does not reach the relay.
+    // session table exists to prevent.
     release = limits.acquire(
       `${grant.instance ?? registry.defaultName}/${grant.containerId.toLowerCase()}`,
     );
@@ -231,21 +220,10 @@ async function accept(
       execId: grant.execId,
       containerId: grant.containerId,
     });
-    sessionAdded = true;
     // Checked before Portainer is asked for anything: a browser that gave up
     // while the ticket was being redeemed should not cause a shell process to
     // be started in the container at all.
-    if (state.closing || gone) {
-      // The permit and the session go back here too. Both are taken a few
-      // lines above and this path returns without reaching the relay, whose
-      // onEnd is what otherwise releases them — so leaving them held leaks a
-      // console slot for the lifetime of the plugin, and three of those is a
-      // console that refuses every attempt until Signal K restarts.
-      release?.();
-      if (sessionAdded) options.sessions.remove(grant.session);
-      browser.close(RELAY_CLOSE.refused, 'the console is no longer available');
-      return;
-    }
+    if (abandoned()) throw new Error(forNobody);
     const client: PortainerClient = registry.get(grant.instance);
     const target = await client.execSocket(grant.execId);
     const upstream = await (options.connect ?? connectWithWs)(
@@ -256,43 +234,38 @@ async function accept(
     // The plugin may have stopped, or the browser given up, while Portainer
     // was answering. Either way there is nothing to relay to, and the socket
     // just opened has to be closed rather than left holding a shell.
-    if (state.closing || gone) {
+    if (abandoned()) {
       upstream.close();
-      release?.();
-      if (sessionAdded) options.sessions.remove(grant.session);
-      browser.close(RELAY_CLOSE.refused, 'the console is no longer available');
-      return;
+      throw new Error(forNobody);
     }
 
     const end = relay(browser, upstream, {
       ...(options.idleMs !== undefined ? { idleMs: options.idleMs } : {}),
       ...(options.heartbeatMs !== undefined ? { heartbeatMs: options.heartbeatMs } : {}),
       onEnd: (reason) => {
-        release?.();
         open.delete(end);
         // Before the log line, so nothing can resize a shell that has gone.
-        options.sessions.remove(grant.session);
+        giveBack();
         options.log(`console on ${grant.containerId.slice(0, 12)} ended: ${reason}`);
       },
     });
     // The relay is listening now, so what was typed in the meantime can go
     // where it was always meant to.
     browser.off?.('message', queue);
-    for (const data of backlog.splice(0)) upstream.send(asBytes(data));
+    for (const data of backlog.splice(0)) upstream.send(asPayload(data));
     open.add(end);
     options.log(`console opened on ${grant.containerId.slice(0, 12)}`);
   } catch (cause) {
-    release?.();
-    if (sessionAdded) options.sessions.remove(grant.session);
-    const refused = cause instanceof StreamLimitError;
-    options.log(
-      `console on ${grant.containerId.slice(0, 12)} refused: ${
-        cause instanceof Error ? cause.message : String(cause)
-      }`,
-    );
+    giveBack();
+    const refusal = abandoned()
+      ? forNobody
+      : cause instanceof StreamLimitError
+        ? 'too many consoles are open'
+        : undefined;
+    options.log(`console on ${grant.containerId.slice(0, 12)} refused: ${messageOf(cause)}`);
     browser.close(
-      refused ? RELAY_CLOSE.refused : RELAY_CLOSE.upstream,
-      refused ? 'too many consoles are open' : 'could not open the shell',
+      refusal ? RELAY_CLOSE.refused : RELAY_CLOSE.upstream,
+      refusal ?? 'could not open the shell',
     );
   }
 }
@@ -330,6 +303,9 @@ async function connectWithWs(target: ConsoleTarget, timeoutMs: number): Promise<
     expiry.unref?.();
     socket.once('open', () => {
       clearTimeout(expiry);
+      // A shell's prompt can arrive in the same read as the upgrade, before the
+      // caller of this has had its turn to listen. The relay resumes it.
+      socket.pause();
       resolve();
     });
     socket.once('error', (error) => {

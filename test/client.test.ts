@@ -1,8 +1,91 @@
+import http from 'node:http';
+import type { AddressInfo } from 'node:net';
 import { Agent, setGlobalDispatcher, type MockAgent } from 'undici';
 import { PortainerClient, environmentHealth } from '../src/client';
 import { PortainerError } from '../src/errors';
 import * as fixtures from './fixtures';
 import { BASE_URL, createClient, createMockAgent, restoreGlobalDispatcher } from './support';
+
+/**
+ * Against real sockets: whether a redirect is followed, and with which headers,
+ * is undici's behaviour rather than something a MockAgent would reproduce.
+ */
+describe('PortainerClient and redirects', () => {
+  const servers: http.Server[] = [];
+  const listen = async (handler: http.RequestListener): Promise<string> => {
+    const server = http.createServer(handler);
+    servers.push(server);
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    return `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+  };
+
+  afterEach(() => {
+    for (const server of servers.splice(0)) server.close();
+  });
+
+  it.each([
+    ['an API key', { mode: 'apiKey', apiKey: 'ptr_secret' }],
+    ['a password', { mode: 'userPass', username: 'boat', password: 'hunter2' }],
+  ] as const)('never carries %s to where a redirect points', async (_what, auth) => {
+    // undici drops Authorization when the origin changes, but not X-API-Key,
+    // and a 307 posts the login body again. A proxy that wants a sign-in, or an
+    // http address that moved to https, is all it takes.
+    const elsewhere: string[] = [];
+    const other = await listen((req, res) => {
+      elsewhere.push(req.url ?? '');
+      res.end('{}');
+    });
+    const portainer = await listen((_req, res) => {
+      res.writeHead(307, { location: `${other}/login` }).end();
+    });
+    const client = new PortainerClient({ baseUrl: portainer, auth });
+
+    const error = await client.systemStatus().catch((cause: unknown) => cause);
+    client.close();
+
+    expect(elsewhere).toEqual([]);
+    expect((error as PortainerError).facadeStatus).toBe(502);
+    expect((error as PortainerError).hint).toContain('redirects');
+  });
+});
+
+describe('PortainerClient and a stream that is refused', () => {
+  it('does not wait forever for the rest of the refusal', async () => {
+    // The caller's signal keeps a followed log open. An error is not one, and its
+    // body stalling held the viewer, and the event stream's retry, for good.
+    const server = http.createServer((req, res) => {
+      if (req.url?.startsWith('/api/endpoints?')) {
+        res.setHeader('content-type', 'application/json');
+        res.end(JSON.stringify([fixtures.localEnvironment]));
+        return;
+      }
+      res.writeHead(500, { 'content-type': 'application/json' });
+      res.write('{"message":');
+    });
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const { port } = server.address() as AddressInfo;
+    const client = new PortainerClient({
+      baseUrl: `http://127.0.0.1:${port}`,
+      auth: { mode: 'apiKey', apiKey: 'ptr_x' },
+    });
+    // The minute a body is given, taken out.
+    const real = setTimeout;
+    const timers = jest
+      .spyOn(global, 'setTimeout')
+      .mockImplementation((run, ms) => real(run, ms === 60_000 ? 50 : ms));
+
+    try {
+      await expect(client.docker.eventStream(new AbortController().signal)).rejects.toMatchObject({
+        status: 500,
+      });
+    } finally {
+      timers.mockRestore();
+      client.close();
+      server.closeAllConnections();
+      server.close();
+    }
+  });
+});
 
 describe('PortainerClient authentication', () => {
   let agent: MockAgent;
@@ -261,7 +344,7 @@ describe('PortainerClient environment resolution', () => {
     client.selectEnvironment(4);
 
     await expect(client.environmentId()).resolves.toBe(4);
-    expect(client.selection).toEqual({ id: 4 });
+    expect(client.describeSelf().environment).toEqual({ id: 4 });
   });
 
   it('drops what it cached for the environment it was pointed away from', async () => {
@@ -545,24 +628,6 @@ describe('PortainerClient TLS and lifecycle', () => {
       restoreGlobalDispatcher();
       close.mockRestore();
     }
-  });
-
-  it('drops cached reads on invalidate', async () => {
-    const agent = createMockAgent();
-    agent
-      .get(BASE_URL)
-      .intercept({ path: '/api/endpoints?excludeSnapshots=true', method: 'GET' })
-      .reply(200, [fixtures.localEnvironment])
-      .times(2);
-
-    const client = createClient(agent);
-    await client.environmentId();
-    client.invalidate();
-    await client.environmentId();
-
-    expect(agent.pendingInterceptors()).toHaveLength(0);
-    await agent.close();
-    restoreGlobalDispatcher();
   });
 
   it('rejects an auth response that carries no jwt', async () => {

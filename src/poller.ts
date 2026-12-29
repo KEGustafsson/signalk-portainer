@@ -1,7 +1,7 @@
 import type { TelemetryLevel } from './config';
 import { DeltaBuilder, type InstanceSnapshot, type MetaValue, type PathValue } from './deltas';
-import { PortainerError } from './errors';
-import { assignKeys } from './paths';
+import { messageOf, PortainerError } from './errors';
+import { assignKeys, nameOf } from './paths';
 import type { InstanceRegistry } from './registry';
 import type { DockerContainer } from './types';
 import type { Notification, Watchdog } from './watchdog';
@@ -30,7 +30,7 @@ export interface PollerDeps {
    * Told which container keys exist after each poll, so PUT handlers can be
    * registered for paths that only become known when a container appears.
    */
-  onKeys?: (instance: string, keys: string[], containers: KeyedContainer[]) => void;
+  onKeys?: (instance: string, containers: KeyedContainer[]) => void;
   /**
    * Reachability, every poll. The plugin status is otherwise a snapshot of
    * start(): a Portainer that comes up a minute later reads as down forever,
@@ -39,7 +39,6 @@ export interface PollerDeps {
   onHealth?: (instances: InstanceHealth[]) => void;
 }
 
-/** One container as the poller saw it, paired with the key it publishes under. */
 /** What one instance looked like on the last poll. */
 export interface InstanceHealth {
   name: string;
@@ -47,6 +46,7 @@ export interface InstanceHealth {
   error?: string;
 }
 
+/** One container as the poller saw it, paired with the key it publishes under. */
 export interface KeyedContainer {
   key: string;
   id: string;
@@ -69,7 +69,7 @@ export class DeltaPoller {
    * that has already published, and is dropped rather than painting over it.
    */
   private readonly tickets = new Map<string, number>();
-  private readonly newest = new Map<string, number>();
+  private readonly newest = new Map<string, { ticket: number; snapshot: InstanceSnapshot }>();
   private stopped = false;
 
   constructor(private readonly deps: PollerDeps) {}
@@ -128,16 +128,12 @@ export class DeltaPoller {
     try {
       const ticket = this.ticket(name);
       const snapshot = await this.snapshot(registry, name);
-      if (!this.stopped) this.publishInstance(name, snapshot, ticket);
+      if (!this.stopped) this.publishInstance(name, snapshot, ticket, true);
     } catch (cause) {
       // `snapshot` contains its own failures and `publishInstance` contains
       // its own; this is the backstop, because an unhandled rejection from a
       // stream callback ends the Signal K process rather than the read.
-      this.deps.log(
-        `event-driven read of instance ${name} failed: ${
-          cause instanceof Error ? cause.message : String(cause)
-        }`,
-      );
+      this.deps.log(`event-driven read of instance ${name} failed: ${messageOf(cause)}`);
     } finally {
       this.refreshing.delete(name);
     }
@@ -183,9 +179,7 @@ export class DeltaPoller {
       try {
         this.deps.onHealth?.(health);
       } catch (cause) {
-        this.deps.log(
-          `reporting health failed: ${cause instanceof Error ? cause.message : String(cause)}`,
-        );
+        this.deps.log(`reporting health failed: ${messageOf(cause)}`);
       }
     } catch (cause) {
       // A poll must never be worse than a poll that reports "unreachable".
@@ -193,7 +187,7 @@ export class DeltaPoller {
       // its own; this is the backstop for everything else, because an
       // unhandled rejection here ends the whole Signal K process rather than
       // the poll.
-      this.deps.log(`poll failed: ${cause instanceof Error ? cause.message : String(cause)}`);
+      this.deps.log(`poll failed: ${messageOf(cause)}`);
     } finally {
       this.polling = false;
     }
@@ -205,35 +199,49 @@ export class DeltaPoller {
    * Contained in its own try: a container list one instance answered with
    * something unexpected must not stop the instance beside it from publishing,
    * and must not stop the health report at the end of the poll either.
+   *
+   * `early` marks a read an event asked for, between two polls.
    */
-  private publishInstance(name: string, snapshot: InstanceSnapshot, ticket: number): void {
+  private publishInstance(
+    name: string,
+    snapshot: InstanceSnapshot,
+    ticket: number,
+    early = false,
+  ): void {
     // A slow interval read and a fast event-driven one race for the same
     // instance. Whichever started later saw the later Docker, so an older
     // read that lands afterwards is dropped: publishing it would put the
     // container back the way it was until something read again.
-    if (ticket < (this.newest.get(name) ?? 0)) return;
-    this.newest.set(name, ticket);
+    const newest = this.newest.get(name);
+    const superseded = newest !== undefined && ticket < newest.ticket;
+    if (!superseded) this.newest.set(name, { ticket, snapshot });
     try {
-      const built = this.builderFor(name).build(snapshot);
-      if (built.values.length > 0 || built.meta.length > 0) {
-        this.deps.publish(built.values, built.meta);
+      if (!superseded) {
+        const built = this.builderFor(name).build(snapshot);
+        if (built.values.length > 0 || built.meta.length > 0) {
+          this.deps.publish(built.values, built.meta);
+        }
       }
-
-      if (this.deps.watchdog) {
-        const notifications = this.deps.watchdog.evaluate(name, snapshot);
+      // A poll has passed all the same, and the watchdog counts them: judged by
+      // the newer picture, or a container whose events keep overtaking the polls
+      // would never use up its grace.
+      if (this.deps.watchdog && !(superseded && early)) {
+        const notifications = this.deps.watchdog.evaluate(
+          name,
+          superseded ? newest.snapshot : snapshot,
+          early,
+        );
         if (notifications.length > 0) this.deps.publishNotifications?.(notifications);
       }
-      if (this.deps.onKeys && snapshot.reachable) {
-        this.deps.onKeys(name, ...describeKeys(snapshot));
+      if (!superseded && this.deps.onKeys && snapshot.reachable) {
+        this.deps.onKeys(name, keyed(snapshot.containers));
       }
     } catch (cause) {
       // Key assignment, delta building, the watchdog and the publish into
       // Signal K itself all run here, and any of them can throw on a container
       // list the plugin did not expect. Contained per instance so that one
       // instance's surprise cannot silence the instance beside it.
-      this.deps.log(
-        `publishing instance ${name} failed: ${cause instanceof Error ? cause.message : String(cause)}`,
-      );
+      this.deps.log(`publishing instance ${name} failed: ${messageOf(cause)}`);
     }
   }
 
@@ -261,7 +269,9 @@ export class DeltaPoller {
     try {
       const client = registry.get(name);
       const [containers, capabilities] = await Promise.all([
-        client.docker.listContainers(true),
+        // Never from the cache the panel fills: an event says something changed
+        // since, and a list from three seconds ago answers it with "running".
+        client.docker.listContainers(true, true),
         client.capabilities().catch(() => undefined),
       ]);
       const snapshot: InstanceSnapshot = { reachable: true, containers: usable(containers) };
@@ -293,17 +303,14 @@ function usable(containers: DockerContainer[]): DockerContainer[] {
 }
 
 /**
- * The keys this snapshot's containers publish under, with the ids behind them,
- * so a PUT on a readable path can reach the right container.
+ * This snapshot's containers with the keys they publish under, so a PUT on a
+ * readable path can reach the right container.
  */
-function describeKeys(snapshot: InstanceSnapshot): [string[], KeyedContainer[]] {
-  const assigned = assignKeys(snapshot.containers);
-  const containers: KeyedContainer[] = [];
-  for (const container of snapshot.containers) {
+function keyed(containers: DockerContainer[]): KeyedContainer[] {
+  const assigned = assignKeys(containers);
+  return containers.flatMap((container) => {
     const key = assigned.get(container.Id)?.key;
-    if (!key) continue;
-    const name = container.Names?.[0]?.replace(/^\//, '');
-    containers.push(name ? { key, id: container.Id, name } : { key, id: container.Id });
-  }
-  return [containers.map((entry) => entry.key), containers];
+    const name = nameOf(container);
+    return key ? [{ key, id: container.Id, ...(name ? { name } : {}) }] : [];
+  });
 }

@@ -367,6 +367,7 @@ describe('facade read routes', () => {
   it('serves a stack file for a stack in this environment', async () => {
     withEnvironment();
     boat().intercept({ path: '/api/stacks', method: 'GET' }).reply(200, fixtures.stacks);
+    boat().intercept({ path: '/api/stacks/3', method: 'GET' }).reply(200, fixtures.stacks[0]);
     boat()
       .intercept({ path: '/api/stacks/3/file', method: 'GET' })
       .reply(200, { StackFileContent: 'services: {}' });
@@ -654,6 +655,7 @@ describe('facade log streaming', () => {
 
     expect(res.status).toBe(200);
     expect(res.headers['content-type']).toContain('text/event-stream');
+    expect(res.headers['cache-control']).toBe('no-store, no-transform');
     // Proxies that buffer would hold every line until a stream that never ends.
     expect(res.headers['x-accel-buffering']).toBe('no');
     expect(events(res.text)).toEqual([
@@ -764,6 +766,31 @@ describe('facade log streaming', () => {
     expect(res.text).toContain('event: error');
     expect(res.text).not.toContain('ptr_abcdefghijklmnopqrstuvwxyz012345');
     expect(res.text).toContain('[redacted]');
+  });
+
+  it('says the hint once mid-stream, and carries what Portainer said', async () => {
+    // The JSON routes had stopped repeating the hint inside the error; the
+    // stream had a mapping of its own, and the viewer showed the hint twice.
+    const registry = failingStream(
+      new PortainerError({
+        status: 500,
+        method: 'GET',
+        path: '/logs',
+        message: 'the log could not be read',
+        hint: 'check the logging driver',
+        body: '{"message":"configured logging driver does not support reading"}',
+      }),
+      { afterALine: true },
+    );
+
+    const res = await request(buildApp(registry)).get('/api/containers/abc123def456/logs/stream');
+
+    const data = /event: error\ndata: (.*)\n/.exec(res.text)?.[1] ?? '{}';
+    expect(JSON.parse(data)).toMatchObject({
+      error: 'the log could not be read',
+      hint: 'check the logging driver',
+      detail: expect.stringContaining('does not support reading') as string,
+    });
   });
 
   it('redacts a failure reported as a status too', async () => {
@@ -996,7 +1023,7 @@ describe('facade log stream lifecycle', () => {
       try {
         for (let line = 0; line < lines; line += 1) {
           state.produced += 1;
-          yield { stream: 'stdout' as const, text: 'x'.repeat(16_000) };
+          yield { stream: 'stdout' as const, text: `${'x'.repeat(16_000)}\n` };
         }
       } finally {
         state.finished = true;
@@ -1853,6 +1880,22 @@ describe('facade error mapping', () => {
     const res = await request(buildApp(failingRegistry('odd'))).get('/api/instances');
     expect(res.status).toBe(500);
     expect(asJson(res.body).error).toBe('odd');
+  });
+});
+
+it('has nothing it answers kept by a browser, a stack’s unmasked file least of all', async () => {
+  const res = await request(buildApp(new InstanceRegistry(config))).get('/api/instances');
+  expect(res.headers['cache-control']).toBe('no-store');
+});
+
+describe('GET /control', () => {
+  it('names the environment, so an open panel can tell it has been switched', async () => {
+    const registry = new InstanceRegistry(config);
+    registry.get('boat').selectEnvironment(4);
+
+    const res = await request(buildApp(registry)).get('/api/control');
+
+    expect(asJson(res.body).environment).toEqual({ id: 4 });
   });
 });
 

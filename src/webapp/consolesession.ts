@@ -82,7 +82,6 @@ export function consoleState(
 export interface ConsoleTicket {
   ticket: string;
   session: string;
-  command: string[];
 }
 
 /**
@@ -97,10 +96,7 @@ export function normalizeTicket(body: unknown): ConsoleTicket | undefined {
   const raw = body as Record<string, unknown>;
   if (typeof raw.ticket !== 'string' || raw.ticket.length === 0) return undefined;
   if (typeof raw.session !== 'string' || raw.session.length === 0) return undefined;
-  const command = Array.isArray(raw.command)
-    ? raw.command.filter((part): part is string => typeof part === 'string')
-    : [];
-  return { ticket: raw.ticket, session: raw.session, command };
+  return { ticket: raw.ticket, session: raw.session };
 }
 
 /**

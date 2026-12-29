@@ -245,13 +245,82 @@ export class LogDemuxer {
   }
 }
 
-/** Splits frames into whole lines, keeping each line's stream. */
-export function toLines(frames: readonly LogFrame[]): LogFrame[] {
-  const lines: LogFrame[] = [];
-  for (const frame of frames) {
-    for (const piece of frame.text.split('\n')) {
-      if (piece.length > 0) lines.push({ stream: frame.stream, text: piece.replace(/\r$/, '') });
+/**
+ * The longest piece of a line held while waiting for the line break that
+ * ends it. Well above any log line worth reading, and far below what a
+ * container writing without newlines could otherwise accumulate.
+ */
+const MAX_HELD_LINE = 64 * 1024;
+
+/**
+ * Frames into whole lines, keeping each line's stream.
+ *
+ * A frame is whatever Docker handed over in one read, and a line can be split
+ * across two of them: a TTY container's output arrives in network-sized chunks,
+ * and a non-TTY message longer than Docker's 16 KiB buffer comes as two frames.
+ * Cut at the edge of each, a line reads as two and a token in it as two halves
+ * that no longer look like one to the redactor. So the tail of a frame is held
+ * until its line break arrives, per stream, since stdout and stderr interleave.
+ *
+ * What cannot be held any longer is cut at a space, which no secret contains, and
+ * so never through one. Text that goes on past the limit without a single space
+ * is no line anyone reads, and is left out, with a note in its place.
+ */
+export class LineSplitter {
+  private readonly held: Record<LogFrame['stream'], string> = { stdout: '', stderr: '' };
+  /** Whether a stream is still in the middle of something being left out. */
+  private readonly skipping: Record<LogFrame['stream'], boolean> = { stdout: false, stderr: false };
+
+  constructor(private readonly longest = MAX_HELD_LINE) {}
+
+  push({ stream, text }: LogFrame): LogFrame[] {
+    let fresh = text;
+    if (this.skipping[stream]) {
+      const end = text.search(/\s/);
+      if (end === -1) return [];
+      this.skipping[stream] = false;
+      fresh = text.slice(end);
     }
+
+    const pieces = (this.held[stream] + fresh).split('\n');
+    let rest = pieces.pop() ?? '';
+    while (rest.length > this.longest) {
+      const space = rest.slice(0, this.longest).search(/\s\S*$/);
+      if (space !== -1) {
+        pieces.push(rest.slice(0, space + 1));
+        rest = rest.slice(space + 1);
+        continue;
+      }
+      pieces.push(`[more than ${this.longest} characters without a space, not shown]`);
+      const end = rest.search(/\s/);
+      this.skipping[stream] = end === -1;
+      rest = end === -1 ? '' : rest.slice(end);
+    }
+    this.held[stream] = rest;
+    return linesOf(stream, pieces);
   }
-  return lines;
+
+  /** Whatever was still waiting when the log ended: its last word. */
+  flush(): LogFrame[] {
+    return (['stdout', 'stderr'] as const).flatMap((stream) => {
+      const rest = this.held[stream];
+      this.held[stream] = '';
+      return linesOf(stream, [rest]);
+    });
+  }
+}
+
+function linesOf(stream: LogFrame['stream'], pieces: readonly string[]): LogFrame[] {
+  return pieces
+    .filter((piece) => piece.length > 0)
+    .map((piece) => ({ stream, text: piece.replace(/\r$/, '') }));
+}
+
+/**
+ * The lines of a log that has been read to its end. However long: what was read
+ * is bounded already, and is here whole.
+ */
+export function toLines(frames: readonly LogFrame[]): LogFrame[] {
+  const splitter = new LineSplitter(Infinity);
+  return [...frames.flatMap((frame) => splitter.push(frame)), ...splitter.flush()];
 }

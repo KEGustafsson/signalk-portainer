@@ -3,28 +3,57 @@
  * that leaves the plugin passes through here.
  */
 
+/**
+ * What a secret looks like. A container decides what is in its log, so each of
+ * these is written to look at a long run of text once, rather than once more
+ * from every place in it that a match might have started.
+ */
 const TOKEN_PATTERNS: readonly RegExp[] = [
   /ptr_[A-Za-z0-9+/=_-]+/g,
-  /\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_.+/=-]*/g,
+  // A JWT, from the start of the word it is in: only a word with two more
+  // joined on by dots can hold one, however long its first part.
+  /(?<![\w-])(?=[\w-]+\.[\w-]+\.)([\w-]*?\b)eyJ[\w-]+\.[\w-]+\.[\w.+/=-]*/g,
   // Credentials embedded in a URL — `https://user:secret@host` — which a
   // transport failure would otherwise quote back at the operator in its hint,
   // and a git repository address for a stack carries as often as not. The
   // password is optional because the common form for a forge token is
   // `https://<token>@host` with no colon at all, and that whole userinfo is
-  // the secret rather than half of it.
-  /(\b[a-z][a-z0-9+.-]*:\/\/)([^/@\s:]+)(?::([^/@\s]+))?@/gi,
+  // the secret rather than half of it. The user is optional too, because that
+  // is how redis is addressed, and the password runs to the last `@`: a literal
+  // one inside it is accepted by browsers and by Go alike.
+  /:\/\/([^/@\s:]*)(?::([^/\s]+))?@/g,
 ];
 
+/** What stands in for a secret. Never a value to be sent anywhere. */
+export const MASK = '[redacted]';
+
 /**
- * How each pattern is replaced. The URL one keeps the scheme, and keeps the
- * user only where there is a password to take its place — userinfo with no
- * password is a token, and naming it would be publishing it.
+ * Text that leaves unmasked, because what comes back is written over the
+ * original: a compose file or a stack's environment, opened in an editor. Masked
+ * on the way out, the mask is what the next deploy would store.
+ *
+ * `redactValue` passes over anything that is not a plain object, and JSON
+ * serializes this as the value it holds, so exempting one field takes nothing
+ * more than wrapping it.
+ */
+export class Verbatim<T> {
+  constructor(private readonly value: T) {}
+
+  toJSON(): T {
+    return this.value;
+  }
+}
+
+/**
+ * How each pattern is replaced. The URL one keeps the user only where there is a
+ * password to take its place — userinfo with no password is a token, and naming
+ * it would be publishing it.
  */
 const REPLACEMENTS: readonly (string | ((...groups: string[]) => string))[] = [
-  '[redacted]',
-  '[redacted]',
-  (_match: string, scheme: string, user: string, password?: string) =>
-    password === undefined ? `${scheme}[redacted]@` : `${scheme}${user}:[redacted]@`,
+  MASK,
+  `$1${MASK}`,
+  (_match: string, user: string, password?: string) =>
+    password === undefined ? `://${MASK}@` : `://${user}:${MASK}@`,
 ];
 
 /**
@@ -62,7 +91,7 @@ function isPlainObject(value: object): boolean {
 /** Replaces anything that looks like a credential in free text. */
 export function redactText(input: string): string {
   return TOKEN_PATTERNS.reduce((text, pattern, index) => {
-    const replacement = REPLACEMENTS[index] ?? '[redacted]';
+    const replacement = REPLACEMENTS[index] ?? MASK;
     return typeof replacement === 'string'
       ? text.replace(pattern, replacement)
       : text.replace(pattern, replacement);
@@ -108,7 +137,7 @@ export function redactValue<T>(value: T, seen: WeakSet<object> = new WeakSet()):
     out[key] = isSecretKey(key)
       ? item === '' || item === undefined || item === null
         ? item
-        : '[redacted]'
+        : MASK
       : redactValue(item, seen);
   }
   seen.delete(object);

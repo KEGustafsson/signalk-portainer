@@ -35,6 +35,10 @@ class FakeXterm {
   onResize(listener: (size: { cols: number; rows: number }) => void): void {
     this.resizeListener = listener;
   }
+  keyHandler: ((event: KeyboardEvent) => boolean) | undefined;
+  attachCustomKeyEventHandler(handler: (event: KeyboardEvent) => boolean): void {
+    this.keyHandler = handler;
+  }
   focus(): void {
     this.focused += 1;
   }
@@ -60,6 +64,33 @@ jest.mock('@xterm/addon-fit', () => ({
 }));
 
 import { createXtermTerminal } from '../../src/webapp/xtermterminal';
+
+describe('the key that leaves the terminal', () => {
+  const press = (init: KeyboardEventInit) => {
+    createXtermTerminal(document.createElement('div'));
+    // xterm answers a key only when this says it may; refused, it goes on to
+    // the page, where the dialog is listening.
+    return built.at(-1)?.keyHandler?.(new KeyboardEvent('keydown', init));
+  };
+
+  it('is kept from xterm, which would send it to the shell', () => {
+    expect(press({ key: ']', ctrlKey: true })).toBe(false);
+  });
+
+  it('is the key in that place on a layout with no bracket of its own', () => {
+    expect(press({ key: 'å', code: 'BracketRight', ctrlKey: true })).toBe(false);
+  });
+
+  it('is not how the page is zoomed where that key is a plus', () => {
+    expect(press({ key: '+', code: 'BracketRight', ctrlKey: true })).toBe(true);
+  });
+
+  it('is not how a Nordic keyboard types a bracket into the shell', () => {
+    // AltGr is reported as Ctrl and Alt together on Windows.
+    expect(press({ key: ']', code: 'Digit9', ctrlKey: true, altKey: true })).toBe(true);
+    expect(press({ key: 'c', ctrlKey: true })).toBe(true);
+  });
+});
 
 describe('createXtermTerminal', () => {
   beforeEach(() => {

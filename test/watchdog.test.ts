@@ -403,8 +403,135 @@ describe('Watchdog', () => {
     });
   });
 
-  it('reports whether anything is being watched', () => {
-    expect(new Watchdog('system.docker', []).idle).toBe(true);
-    expect(watching().idle).toBe(false);
+  describe('a read an event asked for, between polls', () => {
+    const waiting = () => up([container({ State: 'created', Status: 'Created' })]);
+
+    it('does not spend the grace a passing state is given', () => {
+      // Any container's event reads the whole instance, so while compose brings
+      // a stack up these arrive half a second apart. Two of them used to count
+      // as two polls, and sounded an alarm for a container on its way up.
+      const watchdog = watching();
+      watchdog.evaluate('boat', up());
+      watchdog.evaluate('boat', waiting(), true);
+      expect(watchdog.evaluate('boat', waiting(), true)).toEqual([]);
+      expect(watchdog.evaluate('boat', waiting())).toEqual([]);
+
+      // It is a grace, not an exemption.
+      expect(watchdog.evaluate('boat', waiting())[0]?.value.state).toBe('alarm');
+    });
+
+    it('still alarms at once for a container that is not on its way anywhere', () => {
+      const watchdog = watching();
+      watchdog.evaluate('boat', up());
+
+      const raised = watchdog.evaluate('boat', up([container({ State: 'exited' })]), true);
+
+      expect(raised[0]?.value.state).toBe('alarm');
+    });
+  });
+
+  it('listens to the watch that can see the container, not the one with its old id', () => {
+    // Recreated, the container has a new id. The watch still holding the old one
+    // came first, kept their shared path and said the container did not exist —
+    // and when it really did stop, said nothing.
+    const watchdog = new Watchdog('system.docker', [
+      { instance: 'boat', container: 'c1f0e2a3' },
+      { instance: 'boat', container: 'ais-logger' },
+    ]);
+    const recreated = (State: string) => up([container({ Id: 'ffff0000ffff0000', State })]);
+    watchdog.evaluate('boat', up());
+
+    for (let poll = 0; poll < 3; poll += 1) {
+      const said = watchdog.evaluate('boat', recreated('running'));
+      expect(Object.values(states(said))).not.toContain('alarm');
+    }
+    const stopped = watchdog.evaluate('boat', recreated('exited'));
+    expect(stopped.map((entry) => entry.value.message)).toEqual([
+      'Container ais-logger is exited on boat',
+    ]);
+  });
+
+  const labels = {
+    'com.docker.compose.project': 'boat',
+    'com.docker.compose.service': 'ais',
+    'com.docker.compose.container-number': '1',
+  };
+
+  it('nor to the one whose container has been replaced and is still there', () => {
+    const watchdog = new Watchdog('system.docker', [
+      { instance: 'boat', container: 'c1f0e2a3' },
+      { instance: 'boat', container: 'boat_ais' },
+    ]);
+    watchdog.evaluate('boat', up([container({ Labels: labels })]));
+
+    const replaced = watchdog.evaluate(
+      'boat',
+      up([
+        container({ Labels: labels, State: 'exited' }),
+        container({ Labels: labels, Id: 'ffff0000ffff0000', Created: 1 }),
+      ]),
+    );
+
+    expect(Object.values(states(replaced))).not.toContain('alarm');
+  });
+
+  it.each([
+    ['boat_ais', '/boat-ais', '/boat-ais-1'],
+    ['ais-logger', '/ais.logger', '/ais-logger'],
+  ])('nor to the one it replaced, when that answers to %s too', (watch, before, now) => {
+    const watchdog = new Watchdog('system.docker', [{ instance: 'boat', container: watch }]);
+
+    const replaced = watchdog.evaluate(
+      'boat',
+      up([
+        container({ Labels: labels, Names: [before], State: 'exited' }),
+        container({ Labels: labels, Names: [now], Id: 'ffff0000ffff0000', Created: 1 }),
+      ]),
+    );
+
+    expect(states(replaced)['notifications.system.docker.boat.containers.boat_ais']).toBe('normal');
+  });
+
+  const watchingAll = (...containers: string[]) =>
+    new Watchdog(
+      'system.docker',
+      containers.map((name) => ({ instance: 'boat', container: name })),
+    );
+
+  it('gives a path one grace, whichever of its watches is speaking', () => {
+    const watchdog = watchingAll('c1f0e2a3', 'ais-logger');
+    watchdog.evaluate('boat', up());
+
+    // The replacement is only the second one's to see, and gone it is neither's.
+    const starting = up([container({ Id: 'ffff0000ffff0000', State: 'created' })]);
+    expect(watchdog.evaluate('boat', starting)).toEqual([]);
+    expect(Object.values(states(watchdog.evaluate('boat', up([]))))).toEqual(['alarm']);
+  });
+
+  it('leaves the alarm on a path one of its watches has moved off', () => {
+    const watchdog = watchingAll('ais-logger', 'c1f0e2a3');
+    watchdog.evaluate('boat', up());
+
+    const renamed = watchdog.evaluate(
+      'boat',
+      up([
+        container({ Id: 'ffff0000ffff0000', State: 'exited' }),
+        container({ Names: ['/ais-old'] }),
+      ]),
+    );
+
+    expect(states(renamed)).toEqual({
+      'notifications.system.docker.boat.containers.ais_logger': 'alarm',
+      'notifications.system.docker.boat.containers.ais_old': 'normal',
+    });
+  });
+
+  it('raises one alarm for a container watched by name and by id', () => {
+    const watchdog = watchingAll('ais-logger', 'c1f0e2a3');
+    const exited = up([container({ State: 'exited' })]);
+    watchdog.evaluate('boat', up());
+
+    expect(watchdog.evaluate('boat', exited)).toHaveLength(1);
+    expect(watchdog.evaluate('boat', exited)).toEqual([]);
   });
 });

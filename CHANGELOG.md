@@ -7,7 +7,108 @@ this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+### Security
+
+- **A redirect is no longer followed.** The API key went along to whatever host
+  the redirect named, and in username/password mode so could the login itself. A
+  redirected write also arrived as a read that changed nothing and was reported
+  as done. An address that redirects is now an error that says so: set it to
+  where Portainer itself answers.
+- **Nothing the plugin answers is kept by the browser**, now that a stack's file
+  is answered with its secrets in it.
+- **More of a URL's credentials are masked.** A password containing `@`, one
+  with no user in front of it as redis writes them, and one cut in half where a
+  long answer was truncated all used to show.
+- **The three packages the plugin depends on start at their fixed releases.**
+  `undici`, `ws` and `body-parser` had each gained an advisory that an install
+  could still resolve to, among them a TLS-option flaw in undici's `Agent` — the
+  class this plugin builds to trust a Portainer's CA. The lockfile is refreshed
+  within every other range.
+
 ### Fixed
+
+- **Editing a stack no longer replaces its secrets with `[redacted]`.** The
+  compose file and environment were masked on their way to the editor like any
+  other answer, and Deploy sent the mask back: changing one image tag stored
+  `[redacted]` over every password in a URL, token and JWT the stack held. The
+  editor now gets what Portainer holds, and a mask written back over a variable
+  or a repository password is refused.
+- **An event is answered by Docker, not by a recent list.** The read it prompts
+  could be served from the list the panel had fetched up to five seconds before,
+  so a container that had just died was published as running and its alarm waited
+  out the whole interval.
+- **The watchdog no longer sounds for a container on its way up.** Every event on
+  the instance causes a read, and two of those counted as the two polls a
+  passing state is given. Only polls count now. Two watches naming one
+  container, by name and by id, no longer raise its alarm again on every read.
+- **A recreate, a one-off or a Swarm update no longer moves a service's path.**
+  Each briefly or permanently leaves a second container with the service's
+  labels, and a service with one replica then lost its plain key: gauges went
+  blank, and a watch reported a running service as missing.
+- **Events and telemetry follow an environment switch at once.** The event stream
+  stayed on the environment that had been left until its connection dropped.
+- **The status line recovers when the plugin does.** An error raised by one failed
+  probe at startup stood until the next real outage.
+- **A console survives a slow link.** Heavy output over marina wifi queues ahead
+  of the ping that asks whether the browser is still there, and a browser busily
+  reading was taken for one that had gone. The shell's prompt is also no longer
+  lost when it arrives in the same packet as the connection.
+- **A log read at once shows whole lines.** A line Docker hands over in two pieces
+  came out as two, and a token split that way slipped past the masking. The live
+  view already joined them; both now do it the same way.
+- **A broken first server no longer hands its entries to the second.** An allowlist
+  or watchdog entry with no server name means the first enabled one, but was
+  given to the first _valid_ one: a bad token on the boat's row opened a container
+  of the same name on another server to a Signal K PUT.
+- **Switching server no longer aims one Portainer's rows at another.** Until the new
+  server answered, the old one's table stayed up with live buttons, and stack
+  ids are small numbers: Start on a stack of the boat's started whichever stack
+  had that number ashore. If the new server was down, its picker offered the old
+  one's environments, and leaving in the middle of an environment switch locked
+  the panel until it was reloaded.
+- **Ctrl+] leaves a running shell.** The terminal answered the key itself, so it
+  reached the shell and never the dialog, and a console could not be left by
+  keyboard. It also works on layouts with no `]` key of their own.
+- **A long deploy or pull is no longer reported as a lost connection.** The panel gave
+  up after thirty seconds on work it allows five minutes, and offered to send it
+  again while the first was still running.
+- **An answer is shown where it belongs.** One finished stack action re-enabled the
+  buttons of another still running, a slow delete closed the confirmation of a
+  different row, a refused one left its dialog up with the reason hidden behind it,
+  and a pull that failed after its dialog was closed said nothing at all.
+- **Portainer's own explanation is shown everywhere a failure is**, the stack editor
+  included, where "yaml: line 5" is the part that helps.
+- **A failed deploy reads as failed** rather than inactive, and is offered Stop
+  instead of the Start Portainer refuses. **Pull images again** is enough to deploy an
+  unchanged file, pruning is offered only where it is allowed, and an open panel
+  notices an environment switch made from another browser.
+- **Fetching an image without a tag fetches one image.** Docker's API reads a
+  missing tag as _every_ tag, so `nginx` in the Fetch image box set off a
+  download of the whole repository. It now means `latest`, as it does at a
+  prompt.
+- **A webhook can be added to a stack that already polls.** Portainer reports the
+  webhook such a stack lacks as an empty string, which was kept as if it were
+  one: the box was ticked and no URL existed.
+- **Auto-update no longer claims a schedule Portainer 2.44 ignores.** Polling
+  moved to the repository's Source there. The answer now says the schedule was
+  not changed and where to change it, most importantly when turning it off.
+- **A deploy survives a dropped poll.** A deploy running in the background was
+  reported as an unreachable Portainer if a single check on it was lost, and a
+  failed one went on reading "deploying" for fifteen seconds.
+- **Log and event streams wait for an Edge tunnel** as long as every other read
+  does, a longer request timeout is no longer cut short at ten seconds while
+  connecting, and a log read that dies midway says the link failed.
+- **A wrong Portainer password says so.** Portainer answers that with a 422,
+  which was passed on without the hint about the credential.
+- **A chosen environment is saved to the row it was chosen for.** With a parked,
+  disabled row of the same name above the running one, the choice was written to
+  the parked row and reported as saved, then forgotten at the next restart. A
+  name configured with a stray space could not be saved against at all.
+
+- **A log stream that fails says its hint once.** The stream mapped failures
+  separately from every other route and had missed the fix that stopped the hint
+  being repeated inside the error. There is now one mapping, so a stream failure
+  also carries what Portainer itself said about it.
 
 - **A stack write no longer reverts what it was meant to preserve.** Portainer's
   update and redeploy routes rewrite a stack's environment — and the redeploy

@@ -325,6 +325,24 @@ describe('relay', () => {
       end();
     });
 
+    it('does not mistake a slow reader for one that has gone', () => {
+      // Its pong is queued behind the output, and the shell held back for it
+      // cannot be heard at all: heavy output over marina wifi ended the console
+      // while the operator was still reading.
+      const { browser, upstream, end } = pingable(1000);
+      browser.bufferedAmount = 2 * 1024 * 1024;
+      upstream.emit('message', 'a build log');
+
+      jest.advanceTimersByTime(5000);
+      expect(browser.closed).toBeUndefined();
+
+      // Caught up, it is held to the same standard again.
+      browser.bufferedAmount = 0;
+      jest.advanceTimersByTime(3000);
+      expect(browser.terminated).toBe(true);
+      end();
+    });
+
     it('terminates a half-open connection that answers nothing', () => {
       // close() waits for a FIN that a vanished peer will never send, which is
       // how these were held open; terminate is what actually reclaims it.

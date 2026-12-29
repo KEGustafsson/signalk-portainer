@@ -1,5 +1,7 @@
 import type { PluginConfig } from './config';
+import { messageOf } from './errors';
 import { joinPath, matchesContainerIdentity } from './paths';
+import type { KeyedContainer } from './poller';
 import type { InstanceRegistry } from './registry';
 import { isSelfContainer, type SelfContainer } from './self';
 
@@ -61,13 +63,6 @@ export interface ContainerLookup {
   (instance: string, key: string): { id: string; name?: string } | undefined;
 }
 
-/** One container as a poll saw it, keyed by the path segment it publishes under. */
-export interface KnownContainer {
-  key: string;
-  id: string;
-  name?: string;
-}
-
 /**
  * The lookup table after a successful poll of one instance: this instance's
  * entries are replaced wholesale rather than merged.
@@ -78,11 +73,11 @@ export interface KnownContainer {
  * Other instances are untouched — this poll says nothing about them.
  */
 export function replaceKnownContainers(
-  known: ReadonlyMap<string, KnownContainer>,
+  known: ReadonlyMap<string, KeyedContainer>,
   instance: string,
-  containers: readonly KnownContainer[],
-): Map<string, KnownContainer> {
-  const next = new Map<string, KnownContainer>();
+  containers: readonly KeyedContainer[],
+): Map<string, KeyedContainer> {
+  const next = new Map<string, KeyedContainer>();
   const prefix = `${instance}/`;
   for (const [entry, container] of known) {
     if (!entry.startsWith(prefix)) next.set(entry, container);
@@ -171,7 +166,7 @@ export class PutHandlers {
           callback({ state: 'COMPLETED', statusCode: 200 });
         })
         .catch((cause: unknown) => {
-          const message = cause instanceof Error ? cause.message : String(cause);
+          const message = messageOf(cause);
           this.deps.log(`PUT ${path} = ${requested}: ${message}`);
           // A container that has gone is the writer's 404, not a gateway
           // failure: nothing was ever sent to Docker.

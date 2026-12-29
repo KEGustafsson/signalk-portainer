@@ -47,12 +47,37 @@ describe('redactValue', () => {
         url: 'https://deploy:s3cr3t@git.example/boat.git',
         repository: 'https://ghp_AAAABBBBCCCC@git.example/boat.git',
         plain: 'https://git.example/boat.git',
+        userless: 'redis://:s3cr3t@cache:6379',
+        at: 'https://deploy:p@ss@git.example/boat.git',
       }),
     ).toEqual({
       url: 'https://deploy:[redacted]@git.example/boat.git',
       repository: 'https://[redacted]@git.example/boat.git',
       plain: 'https://git.example/boat.git',
+      userless: 'redis://:[redacted]@cache:6379',
+      at: 'https://deploy:[redacted]@git.example/boat.git',
     });
+  });
+
+  it('takes a long line a container made up in its stride', () => {
+    // Every word of these is a place a match could start, and each was followed
+    // to the end of the line: a hundred kilobytes held the whole server for
+    // seconds.
+    const startedAt = performance.now();
+    redactText('a-'.repeat(50_000));
+    redactText('eyJ-'.repeat(25_000));
+    redactText(`${'eyJ-'.repeat(25_000)}.${'eyJ-'.repeat(25_000)}`);
+    redactText('://a:'.repeat(20_000));
+    expect(performance.now() - startedAt).toBeLessThan(1_000);
+  });
+
+  it('masks a JWT however long its header is, and wherever in a word it starts', () => {
+    const jwt = `eyJ${'a'.repeat(5_000)}.eyJ${'b'.repeat(5_000)}.sig`;
+    expect(redactText(`token-${jwt} ok`)).toBe('token-[redacted] ok');
+    expect(redactText(`a.${jwt}`)).toBe('a.[redacted]');
+    // Dotted words are not tokens.
+    expect(redactText('eyJust.a.name some.dotted.word')).toBe('[redacted] some.dotted.word');
+    expect(redactText('www.example.com')).toBe('www.example.com');
   });
 
   it('matches secret keys regardless of separators or casing', () => {

@@ -227,10 +227,12 @@ many lines to start from and how far back to reach, turn timestamps on, and turn
 Follow on to watch it live. stderr is coloured apart from ordinary output and
 can be shown on its own, and what is on screen can be downloaded as a text file.
 The buffer holds the last 5000 lines, and the view follows the tail only while
-you are already at the bottom of it.
+you are already at the bottom of it. The live view waits for the end of a line for
+up to 64 KB of it. Past that the line is broken at a space, or left out with a note
+when it has none.
 
-Streaming uses Server-Sent Events, so it inherits the Signal K session cookie
-and reconnects on its own. A container started without a TTY has its stdout and
+Streaming uses Server-Sent Events, so it inherits the Signal K session cookie. A
+stream that stops says why and offers to start again. A container started without a TTY has its stdout and
 stderr demultiplexed, so each line arrives labelled with the stream it came
 from; a container started _with_ a TTY has no such separation — Docker merges
 stderr into stdout before the plugin sees it — so every line from one of those
@@ -268,11 +270,13 @@ it.
 ### Stacks
 
 Each row offers what applies to it: a running stack is stopped and a stopped one
-started, never both, and Redeploy appears only for a stack that has a
+started, never both, one whose deploy failed can be stopped, and Redeploy appears only for a stack that has a
 repository. **Edit** opens the compose file and the stack's environment
 variables side by side, with toggles for pruning and re-pulling, and a Deploy
 that stays disabled until something changes. **New stack** creates one from a
-file or from a repository. Destructive and disruptive stack actions are
+file or from a repository. Ticking **Pull images again** is reason enough to
+deploy an unchanged file, which is how a stack on `:latest` is brought up to date.
+Destructive and disruptive stack actions are
 confirmed first, in a dialog that names the stack. The delete dialog says
 plainly that the stack's volumes are **left in place**: Portainer CE offers no
 way to remove them with the stack, so that is a separate step in Portainer
@@ -280,8 +284,7 @@ itself. A failed deploy leaves the editor open with the file still in it.
 
 A stack deployed from a repository is shown read-only, and the facade refuses a
 file deploy over it as well: deploying one would detach the stack from git, so
-change the file in git and redeploy instead. Updating a file-based stack drops
-any auto-update Portainer had on it, and the answer says so. `prune` is always
+change the file in git and redeploy instead. `prune` is always
 sent explicitly and defaults to off; turning it on needs **Allow destructive
 operations**, because pruning removes whatever the new file stopped naming.
 
@@ -301,8 +304,8 @@ from, and a full card takes Signal K down with it. Above the table sit the image
 count, what the layers cost and what a prune would free — Docker's own figures,
 taken from `/system/df` rather than summed from the rows, because two images
 built on one base share those layers and adding both sizes counts them twice.
-That read is made when the tab is opened and again after a prune, not on the
-ten-second poll: it walks the layer store, which is seconds of work each time.
+That read is made when the tab is opened and again after a change made from it,
+not on the ten-second poll: it walks the layer store, which is seconds of work each time.
 
 **Reclaim space** deletes untagged layers, which nothing could deploy from. A
 checkbox widens it to every image no container is using — off by default,
@@ -399,6 +402,13 @@ compose up` recreating a container does not move its paths and take every
 dashboard gauge with it. Two containers that would normalise to the same key get
 the short id appended.
 
+A service keeps its path while it is being replaced. The container compose has
+created but not started yet, and the finished tasks Swarm keeps around, carry the
+same labels as the one that is running, so each replica is spoken for by one
+container: the running one, or the newest while none is. The others get no path of
+their own. With more than one replica each path ends in its container's id, as any
+shared key does, so there a replaced replica does get a new one. A one-off started with `docker compose run` goes by its own name.
+
 A container that disappears has its paths published once as `null` and then
 dropped, so a dashboard clears instead of showing a gauge for something that no
 longer exists. Stopping the plugin clears them the same way. An unreachable
@@ -465,7 +475,7 @@ enabled instance (`/instances` and `/health` span them all, and
 | `GET /containers/:id/logs`                 | log lines (`?tail=` `?since=` `?timestamps=`)                                                         |
 | `GET /containers/:id/logs/stream`          | the same, live, as Server-Sent Events                                                                 |
 | `GET /stacks`                              | stacks belonging to this environment                                                                  |
-| `GET /stacks/:id/file`                     | the stack's compose file                                                                              |
+| `GET /stacks/:id/file`                     | the stack's compose file and environment, unmasked: this is what an editor writes back                |
 | `POST /stacks`                             | create from `content` or from `repositoryUrl`                                                         |
 | `POST /stacks/:id/:action`                 | `start` · `stop` · `redeploy` (`?prune=` needs destructive, `?pullImage=`)                            |
 | `PUT /stacks/:id`                          | deploy a new compose file and environment (`prune` needs destructive; refused for a git-backed stack) |
@@ -479,7 +489,7 @@ enabled instance (`/instances` and `/health` span them all, and
 | `GET /containers/:id/stats`                | one reading of CPU, memory, network and block I/O — Docker samples twice, so it takes about a second  |
 | `GET /containers/:id/top`                  | the processes running inside a container                                                              |
 | `GET /swarm/services` `/swarm/nodes`       | 404 unless the daemon is a swarm                                                                      |
-| `GET /control`                             | what the UI may offer, and whether self-protection is active                                          |
+| `GET /control`                             | what the UI may offer, the environment in use, and whether self-protection is active                  |
 | `POST /containers/:id/:action`             | `start` · `stop` · `restart` · `kill` · `pause` · `unpause` · `recreate` (needs destructive)          |
 | `POST /containers/:id/exec`                | a console ticket, redeemed on `ws://…/plugins/signalk-portainer/console?ticket=`                      |
 | `POST /console/resize`                     | `{ session, cols, rows }` — the size of an open console's terminal                                    |
@@ -508,6 +518,14 @@ configuration, carrying its networks and volumes across, and with `?pullImage=tr
 it fetches the image first. It is how a container started by hand — outside any
 stack — is moved to a newer image, and it needs Portainer 2.19 or newer. A stack's
 containers are updated by redeploying the stack instead.
+
+Answers have what looks like a secret masked as `[redacted]`: Portainer and JWT
+tokens, and passwords inside URLs. A password that looks like any other word does
+not, so `GET /stacks` shows a variable `DB_PASSWORD=hunter2` as it is.
+`GET /stacks/:id/file` masks nothing, since a mask in the editor is what the next
+deploy would store. An update is refused when one of its variables contains
+`[redacted]`, unless that is exactly what the variable already holds, and so is
+`[redacted]` for a repository password.
 
 `POST /stacks/:id/redeploy` takes `?prune=` and `?pullImage=` as before, and also
 a JSON body: `{ prune, pullImage, username, password }`. The credentials are for
@@ -719,6 +737,13 @@ accepts it only on a git-backed one — so a stack that has lost its repository
 config has nowhere for the setting to live, and the only route that could set
 it refuses that stack. The plugin refuses a file deploy over a git stack for
 this reason among others.
+
+From Portainer 2.44 the schedule belongs to the repository's **Source** rather
+than to the stack. Portainer still stores an interval set here and reports it
+back, but polls by the Source's, which every stack from that repository shares;
+so the plugin leaves it alone and says so in the answer. Set or clear it under
+**GitOps → Sources** in Portainer. That matters most when turning polling off
+for a stack that keeps redeploying itself. Webhooks still belong to the stack.
 
 ### Who may write
 

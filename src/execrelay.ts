@@ -177,11 +177,10 @@ export function relay(
    * Restarts the idle countdown. Called for what the operator types and for
    * nothing else.
    *
-   * Output used to count as use, and there is no ping/pong on this path, so a
-   * shell printing continuously — `tail -f`, a build log — to a browser that
-   * vanished without a FIN was never idle: it held a process in the container
-   * and an outbound buffer that only grew. The cost is that a shell watched
-   * silently for fifteen minutes ends; the alternative is one that never does.
+   * Output does not count as use: a shell printing continuously — `tail -f`, a
+   * build log — would never be idle, however long ago its reader walked away.
+   * The cost is that a shell watched silently for fifteen minutes ends; the
+   * alternative is one that never does.
    */
   const touch = (): void => {
     if (ended || idleMs <= 0) return;
@@ -219,13 +218,20 @@ export function relay(
   // whatever its socket still says, and terminate() is what reclaims a
   // half-open TCP connection that close() would wait forever to shut down.
   if (heartbeatMs > 0 && can(browser, 'ping')) {
-    const alive = new WeakSet<RelaySocket>([browser, upstream]);
-    for (const socket of [browser, upstream]) {
-      socket.on('pong', () => alive.add(socket));
-    }
+    const sockets = [browser, upstream];
+    const alive = new Set(sockets);
+    for (const socket of sockets) socket.on('pong', () => alive.add(socket));
     heartbeat = setInterval(() => {
       if (ended) return;
-      for (const socket of [browser, upstream]) {
+      // A side that is behind answers late, its ping being queued after all that
+      // output, and the side held back for it is not being read at all. Neither
+      // silence means anything until they have caught up; the idle timeout is
+      // what bounds a reader that never does.
+      if (drains.size > 0) {
+        for (const socket of sockets) alive.add(socket);
+        return;
+      }
+      for (const socket of sockets) {
         if (!can(socket, 'ping')) continue;
         if (!alive.has(socket)) {
           invoke(socket, 'terminate');
@@ -240,6 +246,9 @@ export function relay(
   }
 
   touch();
+  // Handed over paused, so that nothing it said before this was listening was
+  // lost — which for a shell is the prompt.
+  invoke(upstream, 'resume');
   return () => finish('the plugin stopped');
 }
 
@@ -250,7 +259,7 @@ export function relay(
  * as it came. Anything else is stringified rather than dropped: a shell that
  * silently swallows a keystroke is worse than one that sends something odd.
  */
-function asPayload(data: unknown): string | Uint8Array {
+export function asPayload(data: unknown): string | Uint8Array {
   if (typeof data === 'string') return data;
   if (data instanceof Uint8Array) return data;
   if (data instanceof ArrayBuffer) return new Uint8Array(data);

@@ -25,6 +25,17 @@ export class ApiError extends Error {
   }
 }
 
+/** Whatever was thrown, as the error the panel shows. */
+export function asApiError(cause: unknown): ApiError {
+  if (cause instanceof ApiError) return cause;
+  return new ApiError(0, cause instanceof Error ? cause.message : String(cause));
+}
+
+/** A request the panel itself called off, which is not a failure to report. */
+export function isAbort(cause: unknown): boolean {
+  return cause instanceof Error && cause.name === 'AbortError';
+}
+
 interface FacadeError {
   error?: string;
   hint?: string;
@@ -46,14 +57,7 @@ export function apiUrl(path: string, instance?: string): string {
   return `${BASE}${path}${query}`;
 }
 
-/**
- * How long any one request may take before the panel gives up on it.
- *
- * A read heals itself — the poll aborts its predecessor every ten seconds —
- * but a mutation has nothing behind it: the row's buttons stay disabled while
- * the browser waits out its own TCP timeout, which is minutes, and the
- * operator is shown neither an error nor a way to try again.
- */
+/** How long a request may take before the panel gives up on it and says so. */
 const REQUEST_TIMEOUT_MS = 30_000;
 
 /**
@@ -72,9 +76,9 @@ interface Deadline {
   release: () => void;
 }
 
-function withDeadline(caller: AbortSignal | undefined): Deadline {
+function withDeadline(caller: AbortSignal | undefined, limited: boolean): Deadline {
   const deadline = new AbortController();
-  const timer = setTimeout(() => deadline.abort(), REQUEST_TIMEOUT_MS);
+  const timer = limited ? setTimeout(() => deadline.abort(), REQUEST_TIMEOUT_MS) : undefined;
   const expired = (): boolean => deadline.signal.aborted && caller?.aborted !== true;
 
   if (!caller) {
@@ -106,8 +110,9 @@ async function request<T>(
   instance?: string,
   signal?: AbortSignal,
   payload?: unknown,
+  limited = true,
 ): Promise<T> {
-  const deadline = withDeadline(signal);
+  const deadline = withDeadline(signal, limited);
   try {
     return await send<T>(method, path, instance, payload, deadline);
   } finally {
@@ -161,7 +166,7 @@ async function send<T>(
     // The body is read under the same deadline as the headers: a server that
     // answers and then stalls mid-body is the case that hangs longest.
     if (deadline.expired()) throw timedOut();
-    if (cause instanceof Error && cause.name === 'AbortError') throw cause;
+    if (isAbort(cause)) throw cause;
     if (response.ok) {
       // A 200 that is not JSON means something answered instead of the plugin —
       // a proxy, or a login page. Falling back to {} would render an empty
@@ -177,11 +182,12 @@ async function send<T>(
 
   if (!response.ok) {
     const failure = body as FacadeError;
-    // A 401 or 403 with none of the facade's own fields did not come from the
-    // facade: Signal K answered it before the plugin was reached, which means
-    // the session behind this page has expired. "Request failed with 401" sent
-    // operators looking for a Portainer credential that was never involved.
-    if ((response.status === 401 || response.status === 403) && !failure.error) {
+    // The facade never answers 401 — one from Portainer arrives as a 502 — and
+    // never a 403 without saying why. So either came from Signal K, before the
+    // plugin was reached: the session behind this page has expired. Its own words
+    // for that, "Permission Denied", sent operators looking for a Portainer
+    // credential that was never involved.
+    if (response.status === 401 || (response.status === 403 && !failure.error)) {
       throw new ApiError(
         response.status,
         'Your Signal K session has expired',
@@ -215,4 +221,27 @@ export async function apiSend<T>(
   body?: unknown,
 ): Promise<T> {
   return request<T>(method, path, instance, signal, body);
+}
+
+/** One change to something in Docker or Portainer. */
+export interface Change {
+  method: 'POST' | 'PUT' | 'DELETE';
+  path: string;
+  body?: unknown;
+}
+
+/**
+ * Makes a change, and waits for it for as long as it takes.
+ *
+ * A deploy or a pull is given as long as the operator configured, minutes by
+ * default, and the plugin always answers when that runs out. Given up on here
+ * first, one that was going fine was reported as a lost connection, with the
+ * button live again to send it twice. A connection that really is lost ends the
+ * request by itself.
+ */
+export async function apiChange(
+  { method, path, body }: Change,
+  instance?: string,
+): Promise<unknown> {
+  return request<unknown>(method, path, instance, undefined, body, false);
 }

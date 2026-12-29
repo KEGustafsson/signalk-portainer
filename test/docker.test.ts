@@ -91,25 +91,25 @@ describe('PortainerClient docker read surface', () => {
     expectAllConsumed(agent);
   });
 
-  it('waits out the grace period it asked Docker for', async () => {
+  it('waits out the grace period of the container it stops', async () => {
     // Docker holds the request open for the whole grace period before it
-    // SIGKILLs, so a 30s stop bounded by the 10s read budget aborts a call
+    // SIGKILLs, so a stop bounded by the 10s read budget aborts a call
     // that was going to succeed — and Docker stops the container anyway,
     // leaving the operator with an error and a stopped container.
     withEnvironment();
     agent
       .get(BASE_URL)
-      .intercept({ path: '/api/endpoints/1/docker/containers/abc/stop?t=30', method: 'POST' })
+      .intercept({ path: '/api/endpoints/1/docker/containers/abc/stop', method: 'POST' })
       .reply(204, '')
       .delay(150);
 
     const client = createClient(agent, { timeoutMs: 50 });
 
-    await expect(client.docker.stopContainer('abc', 30)).resolves.toBeUndefined();
+    await expect(client.docker.stopContainer('abc')).resolves.toBeUndefined();
   });
 
-  it('holds a call that asked for no grace period to the read budget', async () => {
-    // The budget is widened for the wait the caller asked for, not for
+  it('holds a call that waits for no container to the read budget', async () => {
+    // The budget is widened for the wait a stop has to make, not for
     // everything: a start that hangs must still give up.
     withEnvironment();
     agent
@@ -353,13 +353,16 @@ describe('PortainerClient stacks', () => {
     expect(stacks.map((s) => s.Name)).toEqual(['signalk', 'from-git']);
   });
 
-  /** stackFile resolves ownership first, so both calls are always needed. */
+  /** stackFile resolves ownership first, then reads the stack itself. */
   const interceptOwnership = () => {
     const pool = agent.get(BASE_URL);
     pool
       .intercept({ path: '/api/endpoints?excludeSnapshots=true', method: 'GET' })
       .reply(200, [fixtures.localEnvironment]);
     pool.intercept({ path: '/api/stacks', method: 'GET' }).reply(200, fixtures.stacks);
+    pool
+      .intercept({ path: '/api/stacks/3', method: 'GET' })
+      .reply(200, { ...fixtures.stacks[0], Env: [{ name: 'TZ', value: 'UTC' }] });
     return pool;
   };
 
@@ -369,14 +372,17 @@ describe('PortainerClient stacks', () => {
       .reply(200, { StackFileContent: 'services:\n  influxdb:\n' });
 
     const client = createClient(agent);
-    await expect(client.stackFile(3)).resolves.toContain('influxdb');
+    await expect(client.stackFile(3)).resolves.toEqual({
+      content: 'services:\n  influxdb:\n',
+      env: [{ name: 'TZ', value: 'UTC' }],
+    });
   });
 
-  it('returns an empty string when Portainer omits the file content', async () => {
+  it('returns an empty file when Portainer omits the file content', async () => {
     interceptOwnership().intercept({ path: '/api/stacks/3/file', method: 'GET' }).reply(200, {});
 
     const client = createClient(agent);
-    await expect(client.stackFile(3)).resolves.toBe('');
+    await expect(client.stackFile(3)).resolves.toMatchObject({ content: '' });
   });
 
   it('refuses a stack belonging to another environment', async () => {
@@ -571,6 +577,47 @@ describe('PortainerClient log streams', () => {
     await expect(client.docker.logStream('abc', forever.signal)).rejects.toBeInstanceOf(
       PortainerError,
     );
+  });
+
+  it('waits for an Edge tunnel as long as any other read does', async () => {
+    // Opening the tunnel takes the agent's next check-in. The streams had a
+    // handshake timer of their own, which did not know that.
+    agent
+      .get(BASE_URL)
+      .intercept({ path: '/api/endpoints?excludeSnapshots=true', method: 'GET' })
+      .reply(200, [{ ...fixtures.localEnvironment, Type: 4, EdgeCheckinInterval: 5 }]);
+    agent
+      .get(BASE_URL)
+      .intercept({ path: streamPath, method: 'GET' })
+      .reply(200, 'tunnelled\n')
+      .delay(200);
+
+    const client = createClient(agent, { timeoutMs: 50 });
+    const frames = await client.docker.logStream('abc', new AbortController().signal);
+
+    const text = [];
+    for await (const frame of frames) text.push(frame.text);
+    expect(text.join('')).toBe('tunnelled\n');
+  });
+
+  it('reports a one-shot read that dies midway as the link, not as a crash', async () => {
+    agent
+      .get(BASE_URL)
+      .intercept({ path: '/api/endpoints?excludeSnapshots=true', method: 'GET' })
+      .reply(200, [fixtures.localEnvironment]);
+    const client = createClient(agent);
+    await client.environmentId();
+    const body = new ReadableStream({
+      pull: (controller) => controller.error(new TypeError('terminated')),
+    });
+    jest
+      .spyOn(client as unknown as { send: () => Promise<Response> }, 'send')
+      .mockResolvedValue(new Response(body));
+
+    await expect(client.docker.logs('abc')).rejects.toMatchObject({
+      name: 'PortainerError',
+      status: 0,
+    });
   });
 
   it('leaves the open stream to the caller once the handshake is through', async () => {

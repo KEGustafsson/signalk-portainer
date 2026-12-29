@@ -185,9 +185,9 @@ describe('tables with sparse Docker data', () => {
     expect(screen.getByText('selected')).toBeInTheDocument();
 
     // Only a real "down" earns the red badge; "unknown" is not an outage.
-    expect(screen.getByText('up')).toHaveClass('bg-success');
-    expect(screen.getByText('down')).toHaveClass('bg-danger');
-    expect(screen.getByText('unknown')).toHaveClass('bg-secondary');
+    expect(screen.getByText('up')).toHaveClass('text-bg-success');
+    expect(screen.getByText('down')).toHaveClass('text-bg-danger');
+    expect(screen.getByText('unknown')).toHaveClass('text-bg-secondary');
   });
 
   describe('choosing an environment from the table', () => {

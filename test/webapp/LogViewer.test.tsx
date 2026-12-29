@@ -175,6 +175,17 @@ describe('LogViewer', () => {
     expect(screen.getByText(/Stream ended/)).toBeInTheDocument();
   });
 
+  it('says when it was the plugin that ended the stream, not the container', async () => {
+    const user = userEvent.setup();
+    renderViewer();
+    await screen.findByText('listening on 8086');
+    const source = await startFollowing(user);
+
+    source.emit('end', '{"reason":"the plugin stopped"}');
+
+    expect(await screen.findByText(/Stream ended — the plugin stopped/)).toBeInTheDocument();
+  });
+
   it("reports the server's own failure and offers to try again", async () => {
     const user = userEvent.setup();
     renderViewer();

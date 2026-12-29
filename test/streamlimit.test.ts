@@ -38,6 +38,9 @@ describe('StreamLimiter', () => {
     limits.acquire('boat/b');
 
     expect(() => limits.acquire('boat/c')).toThrow(/Too many log streams are open \(3\)/);
+    expect(() => new StreamLimiter({ total: 0, perTarget: 0 }, 'consoles').acquire('a')).toThrow(
+      'Too many consoles are open',
+    );
   });
 
   it('counts the same container on two instances separately', () => {

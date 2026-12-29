@@ -156,6 +156,41 @@ describe('ContainerEvents', () => {
     expect(changed).toEqual(['boat']);
   });
 
+  it('leaves the old stream for a new one when the environment changes', async () => {
+    // A stream is bound to the environment it was opened on. Left open, it went
+    // on reporting the Docker host that had just been switched away from.
+    const signals: AbortSignal[] = [];
+    const registry = {
+      names: ['boat'],
+      get: () => ({
+        docker: {
+          eventStream: (signal: AbortSignal) => {
+            signals.push(signal);
+            const stream = new FakeStream();
+            streams.push(stream);
+            return Promise.resolve(stream.iterate());
+          },
+        },
+      }),
+    } as unknown as InstanceRegistry;
+    const events = build(registry);
+    events.start();
+    await settle();
+
+    events.restart('boat');
+    await settle();
+
+    expect(signals.map((signal) => signal.aborted)).toEqual([true, false]);
+    streams[1]?.push({ Type: 'container', Action: 'die' });
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(changed).toEqual(['boat']);
+    // Switching on purpose is not an outage.
+    expect(logs).toEqual([]);
+
+    events.restart('elsewhere');
+    expect(events.following).toEqual(['boat']);
+  });
+
   it('does not read for an event that changed nothing it publishes', async () => {
     build(registryOf(['boat'])).start();
     await settle();

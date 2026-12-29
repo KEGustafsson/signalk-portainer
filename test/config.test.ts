@@ -334,6 +334,37 @@ describe('normalizeConfig', () => {
     expect(config.control.allowPutControl).toBe(true);
   });
 
+  it('does not move an unnamed entry to the second server when the first is broken', () => {
+    // "The first enabled one" meant the first that validated. A token deleted
+    // from the boat's row opened a container of the same name on the shore's to
+    // a PUT, and watched the shore for a container that lives on the boat.
+    const config = normalizeConfig({
+      instances: [
+        { name: 'boat', url: 'https://boat.test:9443' },
+        { name: 'shore', url: 'https://shore.test:9443', apiKey: 'ptr_shore' },
+      ],
+      control: { putContainers: [{ container: 'db' }], watchdog: [{ container: 'influx' }] },
+    });
+
+    expect(config.control.putContainers).toEqual([{ instance: 'boat', container: 'db' }]);
+    expect(config.control.watchdog).toEqual([]);
+    expect(config.problems.join('; ')).toContain('watches instance "boat"');
+  });
+
+  it('nor when the first has not even been given a name', () => {
+    const config = normalizeConfig({
+      instances: [
+        { name: '', url: '' },
+        { name: 'shore', url: 'https://shore.test:9443', apiKey: 'ptr_shore' },
+      ],
+      control: { putContainers: [{ container: 'db' }], watchdog: [{ container: 'influx' }] },
+    });
+
+    expect(config.control.putContainers).toEqual([{ instance: 'instance 1', container: 'db' }]);
+    expect(config.control.watchdog).toEqual([]);
+    expect(config.problems).toHaveLength(3);
+  });
+
   it('attaches watchdog entries to the first enabled instance by default', () => {
     const raw: RawConfig = {
       instances: [

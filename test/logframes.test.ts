@@ -1,4 +1,11 @@
-import { LogDemuxer, looksMultiplexed, toLines, type LogFrame } from '../src/logframes';
+import {
+  LineSplitter,
+  LogDemuxer,
+  looksMultiplexed,
+  toLines,
+  type LogFrame,
+} from '../src/logframes';
+import { redactText } from '../src/redact';
 
 /** One Docker log frame around arbitrary payload bytes: 8-byte header, then them. */
 const byteFrame = (stream: 1 | 2, payload: ArrayLike<number>): Uint8Array => {
@@ -260,6 +267,67 @@ describe('toLines', () => {
       { stream: 'stdout', text: 'two' },
       { stream: 'stderr', text: 'bad' },
     ]);
+  });
+
+  it('joins a line Docker handed over in pieces, per stream', () => {
+    // Cut at the frame's edge, a token split across two reads was two halves,
+    // neither of which the redactor recognised.
+    expect(
+      toLines([
+        { stream: 'stdout', text: 'token=ptr_AAAA' },
+        { stream: 'stderr', text: 'bad\n' },
+        { stream: 'stdout', text: 'BBBB done\nlast' },
+      ]),
+    ).toEqual([
+      { stream: 'stderr', text: 'bad' },
+      { stream: 'stdout', text: 'token=ptr_AAAABBBB done' },
+      { stream: 'stdout', text: 'last' },
+    ]);
+  });
+
+  describe('a line too long to wait for the end of', () => {
+    const LONGEST = 64 * 1024;
+    /** What a live view is sent for text that arrives in these pieces. */
+    const live = (...pieces: string[]): string[] => {
+      const splitter = new LineSplitter();
+      const frames = pieces.map((text) => ({ stream: 'stdout' as const, text }));
+      const lines = [...frames.flatMap((frame) => splitter.push(frame)), ...splitter.flush()];
+      return lines.map(({ text }) => text);
+    };
+    const words = 'word '.repeat(LONGEST / 5);
+
+    it.each([
+      ['a token', `ptr_${'A'.repeat(40)}`],
+      ['a token as a password', `https://deploy:hunter2ptr_${'A'.repeat(40)}tail@git.example`],
+      ['a password of any length', `https://u:${'A'.repeat(20_000)}@h`],
+    ])('is never cut through %s', (_what, secret) => {
+      // Each half is redacted by itself, and looks like nothing.
+      for (const at of [1, 12, secret.length - 1]) {
+        const lines = live(
+          `${words.slice(0, -10)} ${secret.slice(0, at)}`,
+          `${secret.slice(at)} ${words}`,
+        );
+        expect(lines.length).toBeGreaterThan(1);
+        expect(lines.join('')).toBe(`${words.slice(0, -10)} ${secret} ${words}`);
+        expect(lines.map(redactText).join('')).not.toMatch(/AAAA|hunter2/);
+      }
+    });
+
+    it('is left out, with a note, when there is nowhere to cut it', () => {
+      // Its end included, which arrives later and would be half of something.
+      const lines = live('x'.repeat(LONGEST), `https://u:${'p'.repeat(LONGEST)}`, 'pp@h and more');
+      expect(lines).toEqual([
+        '[more than 65536 characters without a space, not shown]',
+        ' and more',
+      ]);
+    });
+
+    it('is shown whole in a log that has been read to its end', () => {
+      const line = 'x'.repeat(3 * LONGEST);
+      expect(toLines([{ stream: 'stdout', text: `${line}\n` }])).toEqual([
+        { stream: 'stdout', text: line },
+      ]);
+    });
   });
 
   it('drops the carriage return of CRLF output', () => {

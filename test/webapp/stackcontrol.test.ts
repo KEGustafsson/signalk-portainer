@@ -8,7 +8,6 @@ import {
   envProblems,
   hasChanges,
   intervalProblem,
-  isActive,
   isFromGit,
   nameProblem,
   normalizeStackFile,
@@ -16,6 +15,7 @@ import {
   stackActionLabel,
   stackActionState,
   stackActionsFor,
+  stackStatus,
   webhookUrl,
 } from '../../src/webapp/stackcontrol';
 
@@ -34,10 +34,7 @@ const control = (overrides: Partial<ControlState> = {}): ControlState => ({
   allowSelfManagement: false,
   console: { available: true },
   self: {
-    inContainer: true,
     identified: true,
-    source: 'cgroup',
-    protectionActive: true,
   },
   ...overrides,
 });
@@ -59,6 +56,18 @@ describe('stackActionsFor', () => {
     );
   });
 
+  it('stops a failed deploy, which Portainer will not start, and waits out a running one', () => {
+    const failed = stackActionsFor(stack({ Status: 4 }));
+    expect(failed).toContain('stop');
+    expect(failed).not.toContain('start');
+    const deploying = stackActionsFor(stack({ Status: 3 }));
+    expect(deploying).toEqual(['edit', 'delete']);
+    expect([3, 4].map((Status) => stackStatus(stack({ Status })).label)).toEqual([
+      'deploying',
+      'failed',
+    ]);
+  });
+
   it('leaves start and stop off a kubernetes stack', () => {
     // The plugin's routes go through Portainer's compose and swarm paths.
     const actions = stackActionsFor(stack({ Type: 3 }));
@@ -77,36 +86,28 @@ describe('stackActionState', () => {
   it('keeps edit available even with control disabled', () => {
     // Reading the compose file of a running stack is worth doing on a server
     // nobody is allowed to change.
-    const state = stackActionState(control({ allowPutControl: false }), stack(), 'edit');
+    const state = stackActionState(control({ allowPutControl: false }), 'edit');
     expect(state.enabled).toBe(true);
   });
 
   it('disables everything else while control is disabled, and says which setting', () => {
-    const state = stackActionState(control({ allowPutControl: false }), stack(), 'stop');
+    const state = stackActionState(control({ allowPutControl: false }), 'stop');
     expect(state.enabled).toBe(false);
     expect(state.reason).toContain('Allow Signal K PUT control');
   });
 
   it('offers nothing until the plugin has answered', () => {
-    const state = stackActionState(undefined, stack(), 'stop');
+    const state = stackActionState(undefined, 'stop');
     expect(state.enabled).toBe(false);
     expect(state.reason).toContain('waiting for the plugin');
   });
 
   it('needs the destructive setting for delete alone', () => {
-    expect(stackActionState(control(), stack(), 'stop').enabled).toBe(true);
-    const remove = stackActionState(control(), stack(), 'delete');
+    expect(stackActionState(control(), 'stop').enabled).toBe(true);
+    const remove = stackActionState(control(), 'delete');
     expect(remove.enabled).toBe(false);
     expect(remove.reason).toContain('Allow destructive operations');
-    expect(stackActionState(control({ allowDestructive: true }), stack(), 'delete').enabled).toBe(
-      true,
-    );
-  });
-
-  it('refuses a redeploy for a stack with nothing to redeploy from', () => {
-    const state = stackActionState(control(), stack(), 'redeploy');
-    expect(state.enabled).toBe(false);
-    expect(state.reason).toContain('no repository');
+    expect(stackActionState(control({ allowDestructive: true }), 'delete').enabled).toBe(true);
   });
 });
 
@@ -132,19 +133,22 @@ describe('normalizeStacks', () => {
 
 describe('normalizeStackFile', () => {
   it('reads the file out of a response', () => {
-    expect(normalizeStackFile({ content: 'services:\n' })).toBe('services:\n');
+    expect(
+      normalizeStackFile({ content: 'services:\n', env: [{ name: 'TZ', value: 'UTC' }] }),
+    ).toEqual({ content: 'services:\n', env: [{ name: 'TZ', value: 'UTC' }] });
   });
 
   it('is empty for anything else', () => {
-    expect(normalizeStackFile({})).toBe('');
-    expect(normalizeStackFile(null)).toBe('');
-    expect(normalizeStackFile({ content: 42 })).toBe('');
+    const nothing = { content: '', env: [] };
+    expect(normalizeStackFile({})).toEqual(nothing);
+    expect(normalizeStackFile(null)).toEqual(nothing);
+    expect(normalizeStackFile({ content: 42, env: 'TZ=UTC' })).toEqual(nothing);
   });
 });
 
 describe('environment variables', () => {
   it('reads what the stack was deployed with', () => {
-    const rows = envOf(stack({ Env: [{ name: 'TZ', value: 'UTC' }] }));
+    const rows = envOf([{ name: 'TZ', value: 'UTC' }]);
     expect(rows).toEqual([{ name: 'TZ', value: 'UTC' }]);
   });
 
@@ -264,8 +268,8 @@ describe('labels and state helpers', () => {
   });
 
   it('reads a stack’s own state', () => {
-    expect(isActive(stack({ Status: 1 }))).toBe(true);
-    expect(isActive(stack({ Status: 2 }))).toBe(false);
+    expect(stackStatus(stack({ Status: 1 })).label).toBe('active');
+    expect(stackStatus(stack({ Status: 2 })).label).toBe('inactive');
     expect(isFromGit(stack())).toBe(false);
     expect(isFromGit(stack({ GitConfig: { URL: 'https://x.test' } }))).toBe(true);
     expect(isFromGit(stack({ GitConfig: null }))).toBe(false);
@@ -286,23 +290,8 @@ describe('auto-update', () => {
   it('needs control, but is not destructive', () => {
     // Nothing is deleted by a schedule. What it changes is who deploys the
     // stack, which is exactly what control governs.
-    expect(
-      stackActionState(control({ allowPutControl: false }), stack({ GitConfig: git }), 'autoupdate')
-        .enabled,
-    ).toBe(false);
-    expect(
-      stackActionState(
-        control({ allowDestructive: false }),
-        stack({ GitConfig: git }),
-        'autoupdate',
-      ).enabled,
-    ).toBe(true);
-  });
-
-  it('says why a file-based stack cannot have it', () => {
-    const state = stackActionState(control(), stack(), 'autoupdate');
-    expect(state.enabled).toBe(false);
-    expect(state.reason).toMatch(/repository/);
+    expect(stackActionState(control({ allowPutControl: false }), 'autoupdate').enabled).toBe(false);
+    expect(stackActionState(control({ allowDestructive: false }), 'autoupdate').enabled).toBe(true);
   });
 
   it('is named in the row', () => {

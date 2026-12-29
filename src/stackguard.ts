@@ -11,13 +11,14 @@
  * Portainer deploys through one or the other.
  */
 
+import { isSelfContainer, type SelfContainer } from './self';
 import type { DockerContainer } from './types';
 
 /** The labels that say which stack a container belongs to. */
 const STACK_LABELS = ['com.docker.compose.project', 'com.docker.stack.namespace'] as const;
 
 /** The stack a container belongs to, if it says. */
-export function stackOfContainer(container: DockerContainer): string | undefined {
+function stackOfContainer(container: DockerContainer): string | undefined {
   for (const label of STACK_LABELS) {
     const value = container.Labels?.[label];
     if (typeof value === 'string' && value.length > 0) return value;
@@ -37,30 +38,15 @@ export function stackOfContainer(container: DockerContainer): string | undefined
  */
 export function stackHoldsSelf(
   stackName: string,
-  selfId: string | undefined,
+  self: SelfContainer,
   containers: readonly DockerContainer[],
 ): boolean {
-  if (!selfId) return false;
   const wanted = stackName.trim().toLowerCase();
   if (wanted.length === 0) return false;
 
   return containers.some((container) => {
-    if (!isSameContainer(container.Id, selfId)) return false;
+    if (!isSelfContainer(self, container.Id)) return false;
     const owner = stackOfContainer(container);
     return owner !== undefined && owner.trim().toLowerCase() === wanted;
   });
-}
-
-/**
- * Whether two container references name the same container.
- *
- * One of them is usually a short id — 12 characters of the other — so this is a
- * prefix comparison rather than equality, with a floor so a stray short string
- * cannot match everything.
- */
-function isSameContainer(left: string, right: string): boolean {
-  const a = left.trim().toLowerCase();
-  const b = right.trim().toLowerCase();
-  if (a.length < 12 || b.length < 12) return false;
-  return a.startsWith(b) || b.startsWith(a);
 }

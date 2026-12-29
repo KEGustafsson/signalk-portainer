@@ -315,6 +315,72 @@ describe('facade stack writes', () => {
     });
   });
 
+  describe('secrets in what the editor round-trips', () => {
+    const FILE =
+      'services:\n  app:\n    image: app:1\n    # postgres://boat:hunter2@db/boat, was [redacted]\n';
+    const ENV = [{ name: 'INFLUX_URL', value: 'http://admin:s3cret@influx:8086/#[redacted]' }];
+    const held = { ...fixtures.stacks[0], Env: ENV };
+
+    beforeEach(() => {
+      withEnvironment();
+      boat().intercept({ path: '/api/stacks', method: 'GET' }).reply(200, [held]).persist();
+      boat().intercept({ path: '/api/stacks/3', method: 'GET' }).reply(200, held).persist();
+    });
+
+    it('gives the editor what Portainer holds, and stores what the editor sends', async () => {
+      // Masked on the way out, the mask was what the next deploy stored: one
+      // changed image tag replaced every credential in the file for good.
+      boat()
+        .intercept({ path: '/api/stacks/3/file', method: 'GET' })
+        .reply(200, { StackFileContent: FILE });
+      let sent: Record<string, unknown> = {};
+      boat()
+        .intercept({
+          path: '/api/stacks/3?endpointId=1',
+          method: 'PUT',
+          body: (raw) => {
+            sent = JSON.parse(raw) as Record<string, unknown>;
+            return true;
+          },
+        })
+        .reply(200, held);
+      const server = app();
+
+      const read = asJson<{ content: string; env: unknown }>(
+        (await request(server).get('/api/stacks/3/file')).body,
+      );
+      const content = read.content.replace('app:1', 'app:2');
+      const res = await request(server).put('/api/stacks/3').send({ content, env: read.env });
+
+      expect(res.status).toBe(200);
+      expect(sent.StackFileContent).toBe(FILE.replace('app:1', 'app:2'));
+      expect(sent.Env).toEqual(ENV);
+    });
+
+    it('refuses the environment as the list shows it, masks and all', async () => {
+      const server = app();
+      const list = asJson<{ stacks: { Env: { value: string }[] }[] }>(
+        (await request(server).get('/api/stacks')).body,
+      );
+      const env = list.stacks[0]?.Env;
+      expect(env?.[0]?.value).toBe('http://admin:[redacted]@influx:8086/#[redacted]');
+
+      const res = await request(server).put('/api/stacks/3').send({ content: FILE, env });
+
+      expect(res.status).toBe(400);
+      expect(asJson(res.body).error).toContain('INFLUX_URL');
+    });
+
+    it('refuses the mask for a repository password', async () => {
+      const res = await request(app())
+        .post('/api/stacks/5/redeploy')
+        .send({ username: 'deploy', password: '[redacted]' });
+
+      expect(res.status).toBe(400);
+      expect(asJson(res.body).error).toContain('stands in for one');
+    });
+  });
+
   describe('update', () => {
     it('sends the compose file and reports what it did', async () => {
       withStacks();

@@ -342,6 +342,22 @@ describe('fetching an image', () => {
     });
   });
 
+  it('pulls latest when no tag was named, rather than every tag there is', async () => {
+    // The API is not the CLI: with no tag, Docker pulls all of them.
+    withEnvironment();
+    agent
+      .get(BASE_URL)
+      .intercept({
+        path: '/api/endpoints/1/docker/images/create?fromImage=nginx&tag=latest',
+        method: 'POST',
+      })
+      .reply(200, '{"status":"Status: Downloaded newer image for nginx:latest"}\n');
+
+    await expect(createClient(agent).docker.pullImage('nginx')).resolves.toMatchObject({
+      status: 'Status: Downloaded newer image for nginx:latest',
+    });
+  });
+
   it('sends no registry header for an anonymous pull', async () => {
     // Docker Hub, and any registry that needs no login. Portainer deletes an
     // empty header anyway, but not sending one keeps the request identical to

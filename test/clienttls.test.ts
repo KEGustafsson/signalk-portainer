@@ -119,6 +119,8 @@ describe('the TLS settings reaching the connection', () => {
 
     expect(agents).toHaveLength(1);
     expect(agents[0]).toMatchObject({ headersTimeout: 0, bodyTimeout: 0 });
+    // Its connect budget is 10s, which cut a longer configured timeout short.
+    expect(agents[0]).toMatchObject({ connectTimeout: 10_000 });
     expect(agents[0]?.connect).toBeUndefined();
   });
 });

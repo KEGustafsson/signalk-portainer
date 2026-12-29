@@ -9,17 +9,14 @@ import type { DockerContainer } from '../types';
  * — a disabled button says why, instead of a click ending in a 403.
  */
 
-export interface ControlSelf {
-  inContainer: boolean;
+interface ControlSelf {
   identified: boolean;
   shortId?: string;
-  source: string;
-  protectionActive: boolean;
   warning?: string;
 }
 
 /** Whether this server can serve a console at all, and why not when it cannot. */
-export interface ControlConsole {
+interface ControlConsole {
   available: boolean;
   reason?: string;
 }
@@ -30,6 +27,8 @@ export interface ControlState {
   allowSelfManagement: boolean;
   console: ControlConsole;
   self: ControlSelf;
+  /** The environment the plugin works against, when one has been chosen. */
+  environment?: number;
 }
 
 /**
@@ -52,6 +51,7 @@ export function normalizeControl(body: unknown): ControlState | undefined {
   const console = (
     typeof raw.console === 'object' && raw.console !== null ? raw.console : {}
   ) as Record<string, unknown>;
+  const environment = (raw.environment as { id?: unknown } | null | undefined)?.id;
   return {
     allowPutControl: raw.allowPutControl === true,
     allowDestructive: raw.allowDestructive === true,
@@ -61,26 +61,16 @@ export function normalizeControl(body: unknown): ControlState | undefined {
       ...(typeof console.reason === 'string' ? { reason: console.reason } : {}),
     },
     self: {
-      inContainer: self.inContainer === true,
       identified: self.identified === true,
       shortId: typeof self.shortId === 'string' ? self.shortId : undefined,
-      source: typeof self.source === 'string' ? self.source : 'none',
-      protectionActive: self.protectionActive === true,
       warning: typeof self.warning === 'string' ? self.warning : undefined,
     },
+    ...(typeof environment === 'number' ? { environment } : {}),
   };
 }
 
-export const CONTAINER_ACTIONS = [
-  'start',
-  'stop',
-  'restart',
-  'kill',
-  'pause',
-  'unpause',
-  'remove',
-] as const;
-export type ContainerAction = (typeof CONTAINER_ACTIONS)[number];
+export type ContainerAction =
+  'start' | 'stop' | 'restart' | 'kill' | 'pause' | 'unpause' | 'remove';
 
 export interface ActionState {
   enabled: boolean;
@@ -137,8 +127,10 @@ export function requiresForceToRemove(container: DockerContainer): boolean {
 export function actionsFor(container: DockerContainer): ContainerAction[] {
   switch (container.State) {
     case 'running':
-    case 'restarting':
       return ['stop', 'restart', 'pause', 'kill', 'remove'];
+    // Docker will not freeze a container that is between two starts.
+    case 'restarting':
+      return ['stop', 'restart', 'kill', 'remove'];
     case 'paused':
       return ['unpause', 'stop', 'restart', 'remove'];
     default:
@@ -146,12 +138,8 @@ export function actionsFor(container: DockerContainer): ContainerAction[] {
   }
 }
 
-/** Whether an action may be offered, and the reason when it may not. */
-export function actionState(
-  control: ControlState | undefined,
-  container: DockerContainer,
-  action: ContainerAction,
-): ActionState {
+/** What the configuration rules out by itself, before any one row is looked at. */
+function configured(control: ControlState | undefined, destructive: boolean): ActionState {
   if (!control) {
     return { enabled: false, reason: 'Waiting for the plugin to report what is allowed' };
   }
@@ -162,14 +150,25 @@ export function actionState(
         'Container control is disabled — enable "Allow Signal K PUT control" in the plugin configuration',
     };
   }
-  if (action === 'remove' && !control.allowDestructive) {
+  if (destructive && !control.allowDestructive) {
     return {
       enabled: false,
       reason:
         'Destructive operations are disabled — enable "Allow destructive operations" in the plugin configuration',
     };
   }
-  if (isSelfRow(control, container.Id) && !control.allowSelfManagement) {
+  return { enabled: true };
+}
+
+/** Whether an action may be offered, and the reason when it may not. */
+export function actionState(
+  control: ControlState | undefined,
+  container: DockerContainer,
+  action: ContainerAction,
+): ActionState {
+  const allowed = configured(control, action === 'remove');
+  if (!allowed.enabled) return allowed;
+  if (isSelfRow(control, container.Id) && !control?.allowSelfManagement) {
     return {
       enabled: false,
       reason:
@@ -204,8 +203,7 @@ export function actionVariant(action: ContainerAction): string {
   }
 }
 
-export const IMAGE_ACTIONS = ['remove', 'prune'] as const;
-export type ImageAction = (typeof IMAGE_ACTIONS)[number];
+type ImageAction = 'remove' | 'prune';
 
 const IMAGE_LABELS: Record<ImageAction, string> = {
   remove: 'Delete',
@@ -246,17 +244,7 @@ export function imageReferenceProblem(reference: string): string | undefined {
  * which is why it is offered wherever control is, and refused where it is not.
  */
 export function imagePullState(control: ControlState | undefined): ActionState {
-  if (!control) {
-    return { enabled: false, reason: 'Waiting for the plugin to report what is allowed' };
-  }
-  if (!control.allowPutControl) {
-    return {
-      enabled: false,
-      reason:
-        'Container control is disabled — enable "Allow Signal K PUT control" in the plugin configuration',
-    };
-  }
-  return { enabled: true };
+  return configured(control, false);
 }
 
 /**
@@ -270,24 +258,7 @@ export function imagePullState(control: ControlState | undefined): ActionState {
  * included.
  */
 export function imageActionState(control: ControlState | undefined): ActionState {
-  if (!control) {
-    return { enabled: false, reason: 'Waiting for the plugin to report what is allowed' };
-  }
-  if (!control.allowPutControl) {
-    return {
-      enabled: false,
-      reason:
-        'Container control is disabled — enable "Allow Signal K PUT control" in the plugin configuration',
-    };
-  }
-  if (!control.allowDestructive) {
-    return {
-      enabled: false,
-      reason:
-        'Destructive operations are disabled — enable "Allow destructive operations" in the plugin configuration',
-    };
-  }
-  return { enabled: true };
+  return configured(control, true);
 }
 
 /** What a prune should reach for: untagged layers, or every unused image. */
